@@ -705,6 +705,9 @@ def _stage_prepared(
             prepared.model_directories,
             bundle_dir
             / ("template.json" if template.suffix.lower() == ".json" else "template.yaml"),
+            # The folder types inside an attached folder are mapped too, such as Impact
+            # Subpack's ultralytics_bbox inside ultralytics.
+            getattr(folder_paths, "folder_names_and_paths", {}),
         )
         if template is not None
         else None

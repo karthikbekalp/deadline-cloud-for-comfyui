@@ -95,9 +95,22 @@ PATH parameters for the folders those models are loaded from. The worker uses th
 locations in ComfyUI's extra model paths configuration. Moving a model or changing its
 modification time can require hashing it again.
 
+When models are attached from where they are (the supplied template), other model folder types
+that are registered on this machine at or inside one of those folders are mapped to the same place
+under its mapped location, with no parameter of their own. For example, Impact Subpack's
+`ultralytics_bbox` is the `bbox` folder inside `ultralytics`: when a model is attached from
+`ultralytics`, `COMFYUI_MODEL_ROOTS` also maps `ultralytics_bbox` to a variable such as
+`COMFYUI_MODEL_ROOT_0_1: '{{Param.ComfyModelRoot0}}/bbox'`. A variable name that the template
+already uses keeps its value, and the folder takes the next free number. When there's no room in
+`COMFYUI_MODEL_ROOTS` for every folder type, the ones whose folder holds an attached model are kept
+first. A custom template that supports `COMFYUI_MODEL_ROOTS` needs no change for this.
+
 Older custom templates retain the staged `ModelDirectory` layout. Staging is also used when
-the source file's layout does not match its logical model name, or adding the folder parameters
-would exceed the template's parameter limit. Such submissions can still rehash unchanged models.
+the source file's layout does not match its logical model name, adding the folder parameters
+would exceed the template's parameter limit, or the list of attached model folders would exceed
+OpenJD's 2048 characters. Staged models are mapped only for the folder types they're found in,
+not for the folder types registered inside those folders. Such submissions can still rehash
+unchanged models.
 
 ## Timeouts
 

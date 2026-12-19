@@ -327,6 +327,47 @@ def test_original_model_roots_use_mapped_paths_on_the_worker(tmp_path):
     assert all(value not in json.dumps(config) for value in raw.values())
 
 
+def test_folder_types_inside_a_model_root_are_mapped_on_the_worker(tmp_path):
+    """
+    Impact Subpack lists bbox/face_yolov8m.pt from ultralytics_bbox and loads it through
+    ultralytics, so the worker maps both. Only bbox/ is attached, so segm/ isn't on the worker.
+    """
+    from deadline.comfyui_submitter.model_paths import attach_model_paths
+
+    template = tmp_path / "template.yaml"
+    template.write_text(submit.JOB_TEMPLATE.read_text())
+    root = tmp_path / "workstation" / "ultralytics"
+    face = root / "bbox" / "face_yolov8m.pt"
+    face.parent.mkdir(parents=True)
+    face.write_bytes(b"synthetic model")
+    (root / "segm").mkdir()
+    folders = {
+        "ultralytics_bbox": ([str(root / "bbox")], {".pt"}),
+        "ultralytics_segm": ([str(root / "segm")], {".pt"}),
+        "ultralytics": ([str(root)], {".pt"}),
+    }
+    key = "ultralytics/bbox/face_yolov8m.pt"
+    assert attach_model_paths({key: face}, {key: "ultralytics"}, template, folders) is not None
+    document = yaml.safe_load(template.read_text())
+    # The root's own test has a quoted name, which a Windows run of this one can't make.
+    worker = tmp_path / "worker models 雪" / "ultralytics"
+    (worker / "bbox").mkdir(parents=True)
+    environment = environment_values(
+        tmp_path, {"ComfyModelRoot0": str(root)}, document, ComfyModelRoot0=str(worker)
+    )
+    subprocess.run(
+        ["bash", "-c", "set -euo pipefail\n" + enter_script("# ComfyUI can't read an empty")],
+        env={"PATH": os.environ["PATH"], **environment},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads((tmp_path / "extra_model_paths.yaml").read_text()) == {
+        "attached_model_root_0": {"ultralytics": str(worker)},
+        "attached_model_root_1": {"ultralytics_bbox": f"{worker}/bbox"},
+    }
+
+
 def test_model_paths_map_every_attached_model_folder(tmp_path):
     """Folders outside the common ones, such as style_models, are mapped too."""
     attached = tmp_path / "attached models"
