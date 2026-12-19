@@ -60,6 +60,20 @@ its [`ModelDirectory`](job-reference.md#job-parameters). On Windows, where Comfy
 a subfolder with `\`, such as `SD1.5\model.safetensors`, the job's copy of the workflow names it
 with `/`, as the workers do: `SD1.5/model.safetensors`. Your saved workflow isn't changed.
 
+When models are attached from where they are (the supplied template), a type of model folder that
+a custom node pack registers inside an attached model folder is in the same place on the worker.
+Impact Subpack, for example, lists its detector models from `ultralytics_bbox`, the `bbox` folder
+inside `ultralytics`, and loads them through `ultralytics`, so the job attaches
+`ultralytics/bbox/face_yolov8m.pt`. On the worker, `ultralytics_bbox` is the attached `ultralytics`
+folder's `bbox`, and the node lists `bbox/face_yolov8m.pt` as it does here. Only the model files the
+workflow names are attached, not the rest of those folders.
+
+Staged models don't get those folder types, so a node that lists its models from one of them finds
+none on the worker. Models are staged for an older custom template, when there are more model
+folders than the template has room for, and when a model's file isn't spelled the way the workflow
+names it. On Windows, for example, Impact Subpack names a model `bbox/face_yolov8m.pt` even when its
+folder is `models\ultralytics\BBox`. Rename the folder `bbox` to attach the model from where it is.
+
 The workflow loads each model that a node's inputs name, including a name inside an input that
 holds several values, such as each LoRA in rgthree's **Power Lora Loader**. A LoRA that's switched
 off there isn't loaded, so it isn't attached and gets no warning. A URL that a node downloads a

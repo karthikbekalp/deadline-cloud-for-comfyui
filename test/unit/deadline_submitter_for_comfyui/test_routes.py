@@ -2134,6 +2134,74 @@ def test_bundles_attach_nested_models_by_the_name_the_job_loads_on_windows(comfy
     ]
 
 
+def _impact_folders(comfy) -> Path:
+    """
+    Impact-Subpack's folder types: it lists ultralytics_bbox and ultralytics_segm, and loads
+    through ultralytics, their parent (subpack_nodes.py:9-11, 23-25, 32). Returns ultralytics.
+    """
+    root = comfy.tmp_path / "models" / "ultralytics"
+    extensions = {".pt", ".pth", ".safetensors"}
+    comfy.routes.folder_paths.folder_names_and_paths.update(
+        {
+            "ultralytics_bbox": ([str(root / "bbox")], extensions),
+            "ultralytics_segm": ([str(root / "segm")], extensions),
+            "ultralytics": ([str(root)], extensions),
+        }
+    )
+    return root
+
+
+def _mapped_model_folders(bundle: Path) -> dict[str, list[str]]:
+    """
+    Each folder type the worker's extra model paths get, with the submitted paths it maps to,
+    as the template's Enter script reads COMFYUI_MODEL_ROOTS after OpenJD resolves its variables.
+    """
+    [environment] = yaml.safe_load((bundle / "template.yaml").read_text())["jobEnvironments"]
+    variables = environment["variables"]
+    saved = yaml.safe_load((bundle / "parameter_values.yaml").read_text())["parameterValues"]
+    values = {item["name"]: item["value"] for item in saved}
+    folders: dict[str, list[str]] = {}
+    for folder, variable in json.loads(variables["COMFYUI_MODEL_ROOTS"]):
+        mapped = re.fullmatch(r"\{\{Param\.(\w+)\}\}(?:/(.+))?", variables[variable])
+        assert mapped, variables[variable]
+        subfolder = mapped[2].split("/") if mapped[2] else []
+        folders.setdefault(folder, []).append(str(Path(values[mapped[1]], *subfolder)))
+    return folders
+
+
+@pytest.mark.parametrize(
+    "model", ["bbox/face_yolov8m.pt", "segm/person_yolov8m-seg.pt"], ids=["bbox", "segm"]
+)
+def test_folder_types_inside_an_attached_root_are_mapped_on_the_worker(comfy, model):
+    """
+    UltralyticsDetectorProvider lists bbox/face_yolov8m.pt from ultralytics_bbox, but the file is
+    found as ultralytics/bbox/face_yolov8m.pt. With only ultralytics mapped, the worker's list was
+    empty: "the server reports 0 installed options for model_name".
+    """
+    root = _impact_folders(comfy)
+    for name in ("bbox/face_yolov8m.pt", "segm/person_yolov8m-seg.pt"):
+        (root / name).parent.mkdir(parents=True)
+        (root / name).write_bytes(b"model")
+    workflow = {
+        **WORKFLOW,
+        "4": {"class_type": "UltralyticsDetectorProvider", "inputs": {"model_name": model}},
+    }
+    status, response = run(call(comfy, "/deadline/bundle", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, response
+    bundle = Path(response["job_bundle"])
+    assert _mapped_model_folders(bundle) == {
+        "ultralytics": [str(root)],
+        "ultralytics_bbox": [str(root / "bbox")],
+        "ultralytics_segm": [str(root / "segm")],
+    }
+    # Attached once, from its one root.
+    references = yaml.safe_load((bundle / "asset_references.yaml").read_text())
+    assert references["assetReferences"]["inputs"]["filenames"] == [str(root / model)]
+    saved = yaml.safe_load((bundle / "parameter_values.yaml").read_text())["parameterValues"]
+    assert [item["name"] for item in saved if "ModelRoot" in item["name"]] == ["ComfyModelRoot0"]
+    assert response["warnings"] == []
+
+
 def test_old_templates_still_stage_models_in_the_bundle(comfy, monkeypatch):
     _use_legacy_model_template(comfy, monkeypatch)
     fake_tools(monkeypatch, comfy.tmp_path)
