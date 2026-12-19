@@ -8,6 +8,7 @@ queue and fleets.
 - [Workers](#workers)
 - [Job parameters](#job-parameters)
 - [Timeouts](#timeouts)
+- [The task's log](#the-tasks-log)
 - [Workflows with lists](#workflows-with-lists)
 - [Host requirements](#host-requirements)
 - [The job bundle](#the-job-bundle)
@@ -121,6 +122,50 @@ unchanged models.
 
 `comfy run` also waits up to **Workflow Timeout** for ComfyUI to report progress, since loading a
 large model can take minutes without any. Raise it for long video workflows.
+
+## The task's log
+
+The session's log in Deadline Cloud monitor shows each task's log as the task runs:
+
+- Lines that start with `comfy:` are from the job's scripts and from comfy-cli. `comfy run` prints
+  each of its events, such as the workflow's progress, as one line of JSON.
+- Lines that start with `comfyui:` are ComfyUI's own log: what ComfyUI and the custom node packs
+  print, such as `got prompt`, a node's error and its traceback, or a warning. A workflow can
+  succeed with warnings, such as `Lora "…" not found, skipping.` from rgthree's
+  **Power Lora Loader**, or `warning, embedding:… does not exist, ignoring`. See
+  [A task succeeds, but its outputs aren't what you expect](troubleshooting.md#a-task-succeeds-but-its-outputs-arent-what-you-expect).
+
+Each line of ComfyUI's log shows where it was logged:
+
+- The `ComfyUIServer` environment's start shows what ComfyUI printed as it started, such as the
+  custom node packs' start-up messages and `Import times for custom nodes:`. When ComfyUI stops
+  before it's ready, as when it or a custom node raises an error as it starts, the log shows above
+  the environment's error.
+- Each task shows what ComfyUI logged since the last task, as ComfyUI logs it, and the rest when
+  the task ends, such as `Prompt executed in … seconds`. A task that fails, times out or is
+  canceled shows it too, above its error.
+- The environment's end shows the rest, before it stops ComfyUI. Once ComfyUI is stopped, it shows
+  what ComfyUI logged as it stopped, then removes the log file from the ComfyUI folder.
+
+Each of these saves how far it showed the log, and the next one shows what came after. When one
+is killed before it saves its place, such as a canceled task that doesn't stop in time, the next
+one shows those lines again: lines can repeat, but none are skipped.
+
+ComfyUI holds what a custom node prints with `print()` until it next logs an info or a warning
+line, or until about 8 KB of it builds up. ComfyUI runs with `--log-stdout`, so that each of those
+lines writes out what was printed before it: a custom node's message shows with ComfyUI's next log
+line, which can come some time after the node printed it.
+
+Each of these shows at most ComfyUI's first 1 MiB of log, then its last 256 KiB, and a line that
+says how much it left out between them. A line longer than 64 KiB is cut. Terminal colors are taken
+out. A progress bar shows once for each run of its redraws, as it last looked. A bar's last redraw
+reaches the log only when ComfyUI next writes to the same output, so a bar can show as it looked
+just before it ended, such as at 95%, and its last state can show later, on a line of its own, or
+not at all.
+
+The job's log holds ComfyUI's console output, including whatever custom node packs print, which
+anyone with access to the queue's logs can read, so packs shouldn't print secrets. Showing the log
+never changes whether a task succeeds.
 
 ## Workflows with lists
 

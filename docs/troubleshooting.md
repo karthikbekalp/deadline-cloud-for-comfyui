@@ -14,6 +14,7 @@ their tasks, see [Run lists as tasks](tasks.md#troubleshooting).
 - [On the workers](#on-the-workers)
   - [The job's tasks wait and don't start](#the-jobs-tasks-wait-and-dont-start)
   - [Task failures](#task-failures)
+  - [A task succeeds, but its outputs aren't what you expect](#a-task-succeeds-but-its-outputs-arent-what-you-expect)
 
 ## In ComfyUI
 
@@ -126,7 +127,9 @@ No worker in the queue's fleets meets the job's host requirements. Check them un
 
 ### Task failures
 
-Read the task's log in Deadline Cloud monitor. The job's own messages include:
+Read the task's log in Deadline Cloud monitor. Lines that start with `comfyui:` are ComfyUI's own
+log, such as a node's error and its traceback, just above the task's error. See
+[The task's log](job-reference.md#the-tasks-log). The job's own messages include:
 
 | Message | What to do |
 |---|---|
@@ -134,10 +137,25 @@ Read the task's log in Deadline Cloud monitor. The job's own messages include:
 | "A custom node failed to import" | The log above it has the import error. Check that the pack works with the worker's ComfyUI, and that its `requirements.txt` installs. |
 | "The requirements of … use pip options, paths or URLs that jobs don't install" | Change the pack's `requirements.txt`. See [requirements.txt](attachments.md#requirementstxt). |
 | "Couldn't install the requirements of …" or "The custom nodes' dependencies conflict" | Check the pip output in the log. Two packs can need versions of a package that can't be installed together. |
-| "The ComfyUI server didn't start within …" | Raise **Server Start Timeout** under **Advanced settings > Timeouts**. |
+| "ComfyUI stopped before it was ready." | The `comfyui:` lines above it end with why, such as a custom node's error, a GPU that ComfyUI can't use, or an option in **Extra ComfyUI Arguments** that the worker's ComfyUI doesn't know. Fix that. |
+| "The ComfyUI server didn't start within …" | ComfyUI said it was ready, but didn't answer within **Server Start Timeout**. Check the `comfyui:` lines above it, and raise **Server Start Timeout** under **Advanced settings > Timeouts**. |
 | "Workflow has … validation error(s) against server", with a hint such as "node 40: adapt_denoise_steps: expected BOOLEAN, got int" | The worker's `comfy run` checks every node against the worker's ComfyUI and custom nodes before it runs the workflow, so the workflow can run in your ComfyUI and still fail here. A common cause is a value on a node that no output uses: `comfy run` checks it, but ComfyUI skips the node. Another is a version of a custom node pack on the workers that differs from this machine's, such as one that the job doesn't attach. Fix or remove the value or node that the hint names, or attach the pack. See [The workflow's values](job-reference.md#the-workflows-values). |
-| "The workflow didn't finish within the Workflow Timeout of … seconds." | Raise **Workflow Timeout**, or use a bigger worker. See [Timeouts](job-reference.md#timeouts). |
+| "The workflow didn't finish within the Workflow Timeout of … seconds." | Check the `comfyui:` lines above it. A node's error there, with no `Prompt executed` after it, can mean that ComfyUI stopped running workflows, so a longer timeout won't help: fix the error. Otherwise, raise **Workflow Timeout**, or use a bigger worker. See [Timeouts](job-reference.md#timeouts). |
 | "The workflow produced no output files. Add a Save node, such as SaveImage." | Add a Save node, such as **Save Image**, to the workflow, or turn on a node's save option. See [A warning that nothing saves files](#a-warning-that-nothing-saves-files). |
 
 A task on a Windows worker fails: see [Workers](job-reference.md#workers) and
 [Host requirements](job-reference.md#host-requirements).
+
+### A task succeeds, but its outputs aren't what you expect
+
+A node can skip a model that it doesn't find, and the workflow still succeeds. Look for warnings in
+the task's `comfyui:` lines, such as:
+
+- `Lora "…" not found, skipping.`, from rgthree's **Power Lora Loader**.
+- `warning, embedding:… does not exist, ignoring`, for an embedding that a prompt names.
+
+The job attaches a LoRA that Power Lora Loader loads when it's in ComfyUI's model folders on this
+machine: check the panel's [warnings about models](#warnings-about-models-or-custom-nodes). The
+job doesn't attach the embeddings that prompts name, so install those on the workers. Then submit
+again. The custom node packs' start-up messages are in the session's first lines, before its first
+task. See [The task's log](job-reference.md#the-tasks-log).
