@@ -181,7 +181,7 @@ jobEnvironments:
     actions:
       onEnter:
         command: bash
-        args: ['{{Env.File.Enter}}', '{{Env.File.CheckRequirements}}']
+        args: ['{{Env.File.Enter}}', '{{Env.File.CheckRequirements}}', '{{Env.File.ServerLog}}']
         timeout: 7200
       onExit:
         command: bash
@@ -428,10 +428,25 @@ jobEnvironments:
         fi
 
         PORT=$(python -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+        # comfy launch writes what ComfyUI prints to a log file, which $2 shows in the session's
+        # log: this script shows what ComfyUI printed as it started, each task what it printed
+        # while the task ran, and the Exit script the rest. Tasks use the session's copy. A
+        # custom template whose onEnter doesn't pass it runs without it.
+        SERVER_LOG=""
+        if [ -n "${2:-}" ]; then
+            SERVER_LOG="$COMFYUI_SESSION_DIR/comfyui_server_log.py"
+            cp -- "$2" "$SERVER_LOG"
+        fi
+        # Shows what ComfyUI printed so far. Fails when it couldn't show all of it.
+        show_server_log() {
+            [ -n "$SERVER_LOG" ] && python -I "$SERVER_LOG" start "$PORT"
+        }
         echo "openjd_status: Starting ComfyUI with comfy launch"
-        # Parse the extra arguments as words, then pass them directly as argv.
+        # Parse the extra arguments as words, then pass them directly as argv. comfy launch
+        # returns once ComfyUI is ready, or has stopped: then the launcher exits with 3.
+        LAUNCHED=0
         COMFYUI_PORT="$PORT" COMFYUI_BASE_DIR="$BASE_DIR" COMFYUI_INPUT_DIR="$INPUT_DIR" \
-            python - ${MODEL_PATH_ARGS[@]+"${MODEL_PATH_ARGS[@]}"} <<'PY'
+            python - ${MODEL_PATH_ARGS[@]+"${MODEL_PATH_ARGS[@]}"} <<'PY' || LAUNCHED=$?
         import os
         import shlex
         import subprocess
@@ -476,6 +491,9 @@ jobEnvironments:
                 "--base-directory", os.environ["COMFYUI_BASE_DIR"],
                 "--input-directory", os.environ["COMFYUI_INPUT_DIR"],
                 "--output-directory", os.environ["COMFYUI_OUTPUT_DIR"],
+                # ComfyUI logs to stdout, then, and each line it logs writes out what custom
+                # nodes printed before it, which would otherwise wait in ComfyUI's buffer.
+                "--log-stdout",
             ],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
@@ -484,21 +502,35 @@ jobEnvironments:
         with process.stdout:
             for line in process.stdout:
                 diagnostic(line.rstrip("\r\n"))
-        sys.exit(process.wait())
+        sys.exit(3 if process.wait() else 0)
         PY
+        if [ "$LAUNCHED" -eq 3 ]; then
+            # What ComfyUI printed before it stopped, such as a custom node's error.
+            show_server_log || true
+            echo "openjd_fail: ComfyUI stopped before it was ready. See the log above."
+            exit 1
+        elif [ "$LAUNCHED" -ne 0 ]; then
+            exit "$LAUNCHED"
+        fi
         echo "openjd_env: COMFYUI_PORT=$PORT"
 
         for (( i = 0; i < COMFYUI_SERVER_START_TIMEOUT; i++ )); do
             if curl -sf "http://127.0.0.1:$PORT/system_stats" > /dev/null; then
                 echo "ComfyUI server is ready after ${i}s"
                 curl -s "http://127.0.0.1:$PORT/system_stats" 2>&1 | diagnostics
+                # What ComfyUI and the custom nodes printed as they loaded.
+                SHOWN=1
+                show_server_log || SHOWN=0
                 # ComfyUI starts even when a custom node fails to import, then fails each
                 # workflow that uses it, so fail here with the import error instead.
                 LOG=$(comfy --skip-prompt --json --workspace "$COMFYUI_LOCATION" logs --port "$PORT" --tail 5000 2>/dev/null \
                     | python -c 'import json, sys; print("".join(json.load(sys.stdin)["data"]["lines"]))' || true)
                 if grep -q "(IMPORT FAILED)" <<< "$LOG"; then
-                    grep -A20 "Traceback\|Cannot import\|(IMPORT FAILED)" <<< "$LOG" \
-                        | diagnostics || true
+                    # The import error, when the log above doesn't have all of it.
+                    if [ "$SHOWN" -eq 0 ]; then
+                        grep -A20 "Traceback\|Cannot import\|(IMPORT FAILED)" <<< "$LOG" \
+                            | diagnostics || true
+                    fi
                     comfy --skip-prompt stop --port "$PORT" 2>&1 | diagnostics || true
                     echo "openjd_fail: A custom node failed to import"
                     exit 1
@@ -507,6 +539,7 @@ jobEnvironments:
             fi
             sleep 1
         done
+        show_server_log || true
         echo "openjd_fail: The ComfyUI server didn't start within ${COMFYUI_SERVER_START_TIMEOUT}s"
         exit 1
     - name: CheckRequirements
@@ -686,6 +719,405 @@ jobEnvironments:
 
         if __name__ == "__main__":
             sys.exit(main(*sys.argv[1:]))
+    - name: ServerLog
+      filename: comfyui_server_log.py
+      type: TEXT
+      data: |
+        """
+        Shows the ComfyUI server's own log in the session's log: what ComfyUI and the custom node packs
+        print, such as a pack's start-up messages, its model downloads and pip installs, and warnings,
+        such as an embedding that isn't found. comfy launch --background writes the server's output to
+        a file in the ComfyUI folder, which ComfyUI keeps writing after comfy launch returns. Each action
+        of the session shows what the file got since the last one saved its place: in the action it
+        arrived in, or, when an action is killed before it saves its place, again in the next one.
+
+        The server environment's Enter script copies this file into the session, and runs
+        "comfyui_server_log.py start PORT" once ComfyUI is ready, or has stopped, to show its start-up
+        log. The task script imports it to show the log as ComfyUI writes it. The Exit script runs
+        "comfyui_server_log.py rest" before it stops ComfyUI, and once it's stopped, "rest" again, for
+        what ComfyUI logged as it stopped, then "comfyui_server_log.py remove PORT".
+
+        Each line gets the "comfyui: " prefix, so a pack can't print an OpenJD control line into the
+        session log. Terminal colors are taken out, and a progress bar shows as it last looked, once for
+        each run of its redraws. Each action shows at most SHOWN_BYTES of the log as it arrives, then the
+        last TAIL_BYTES when it ends, so a pack that prints a lot can't fill the session log or the
+        task's memory. Reading the log never changes an action's exit code.
+        """
+
+        import collections
+        import json
+        import os
+        import re
+        import stat
+        import subprocess
+        import sys
+        import threading
+        import time
+
+        PREFIX = "comfyui: "
+        # Where the session's last action stopped showing the log, in the session's folder.
+        STATE = "comfyui-server-log.json"
+        SHOWN_BYTES = 1 << 20
+        TAIL_BYTES = 256 << 10
+        # Longer lines are cut.
+        LINE_BYTES = 64 << 10
+        READ_BYTES = 1 << 20
+        READS = 8
+        POLL_SECONDS = 0.5
+        # At the end, what ComfyUI logs right after a workflow, such as "Prompt executed in 2.5
+        # seconds", is waited for: until the log is quiet for QUIET_SECONDS, at most SETTLE_SECONDS.
+        QUIET_SECONDS = 0.3
+        SETTLE_SECONDS = 2
+        # Terminal control sequences, such as the colors of ComfyUI's [INFO] and [WARNING] tags.
+        ESCAPES = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[ -/]*[0-~])")
+        # A tqdm progress bar with a total, such as a KSampler's " 45%|<bar>| 9/20 [00:00<00:01,
+        # 10.91it/s]", where tqdm draws <bar> with block characters. comfy launch writes each redraw on a
+        # line of its own, and a second bar that's open at the same time adds a blank line to each of its
+        # redraws. (This file is ASCII, so the job bundle keeps it as a YAML literal block.)
+        BAR = re.compile(
+            r"(?P<desc>(?:.*: )?) *(?P<percent>\d{1,3})%\|[^|]*\| *"
+            r"(?P<n>[0-9.]+[kMGTPEZY]?)/(?P<total>[0-9.]+[kMGTPEZY]?) \[.*\] *"
+        )
+        # The most bars drawn at the same time that are kept to show as they last looked, and the
+        # longest line that's read as a bar.
+        BARS = 4
+        BAR_LENGTH = 1000
+
+
+        def diagnostic(text, prefix="comfy: "):
+            # Keep every physical log line short: OpenJD can split long lines into records.
+            width = 4095 - len(prefix)
+            for line in str(text).replace("\r", "\\r").split("\n"):
+                for offset in range(0, max(1, len(line)), width):
+                    sys.stdout.write(prefix + line[offset : offset + width] + "\n")
+            sys.stdout.flush()
+
+
+        def size_text(size):
+            return f"{size / (1 << 20):.1f} MiB" if size >= 1 << 20 else f"{size / (1 << 10):.0f} KiB"
+
+
+        def saved_place(session_dir):
+            """The log's path, and how far into it the session's last action showed it."""
+            try:
+                with open(os.path.join(session_dir, STATE), encoding="utf-8") as f:
+                    saved = json.load(f)
+                return str(saved["path"]), int(saved["offset"])
+            except (OSError, ValueError, KeyError, TypeError):
+                return None, 0
+
+
+        class ServerLog:
+            """
+            The ComfyUI server's log file, from where the session's last action stopped showing it.
+            show(text, prefix=...) prints a line, as diagnostic() does.
+            """
+
+            def __init__(self, session_dir, show=diagnostic):
+                self.state = os.path.join(session_dir, STATE)
+                self.show = show
+                self.path, self.offset = saved_place(session_dir)
+                self.file = None
+                # The end of the log that isn't a whole line yet.
+                self.pending = b""
+                # After skipping ahead, the rest of a line that was skipped.
+                self.resync = False
+                self.shown = 0
+                self.tail = collections.deque()
+                self.tail_bytes = 0
+                self.left_out = 0
+                # The progress bars being redrawn, by their description and total: each one's percent,
+                # count, line and size, shown once their redraws end.
+                self.bars = {}
+                # The state each bar was last shown in, so a bar's last redraw, repeated, shows once.
+                self.shown_bars = {}
+                # Blank lines, shown before the next line unless it's a progress bar's.
+                self.blanks = 0
+                self.stopping = threading.Event()
+                self.thread = None
+
+            def read(self):
+                """Shows what the log got since the last read. Returns whether it got anything."""
+                if self.file is None:
+                    # A link in its place isn't followed, and anything but a file, such as a FIFO that
+                    # nothing writes to, isn't read: comfy-cli writes neither.
+                    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                    fd = os.open(self.path, flags)
+                    try:
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            raise OSError(f"{self.path!r} isn't a file")
+                        self.file = os.fdopen(fd, "rb")
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                got = False
+                # At most READS * READ_BYTES at a time: the next read goes on from there.
+                for _ in range(READS):
+                    size = os.fstat(self.file.fileno()).st_size
+                    if size < self.offset:
+                        # A new log, as when comfy launch starts ComfyUI again.
+                        self.offset, self.pending, self.resync = 0, b"", False
+                    if self.shown >= SHOWN_BYTES and size - self.offset > TAIL_BYTES:
+                        # Only the last TAIL_BYTES are kept, so what's before them isn't read, and the
+                        # lines kept so far are left out too.
+                        start = size - TAIL_BYTES
+                        self.file.seek(start - 1)
+                        self.resync = self.file.read(1) != b"\n"
+                        self.left_out += start - self.offset + len(self.pending) + self.tail_bytes
+                        self.left_out += sum(bar[3] for bar in self.bars.values()) + self.blanks
+                        self.offset, self.pending = start, b""
+                        self.tail.clear()
+                        self.tail_bytes = 0
+                        self.bars.clear()
+                        self.blanks = 0
+                    self.file.seek(self.offset)
+                    data = self.file.read(READ_BYTES)
+                    if not data:
+                        break
+                    got = True
+                    self.offset += len(data)
+                    self._add(data)
+                return got
+
+            def _add(self, data):
+                if self.resync:
+                    end = data.find(b"\n")
+                    self.left_out += len(data) if end < 0 else end + 1
+                    if end < 0:
+                        return
+                    data, self.resync = data[end + 1 :], False
+                lines = (self.pending + data).split(b"\n")
+                self.pending = lines.pop()
+                # A progress bar redraws itself after a carriage return: keep its last state.
+                redraw = self.pending.rfind(b"\r", 0, len(self.pending) - 1)
+                if redraw >= 0:
+                    self.pending = self.pending[redraw:]
+                if len(self.pending) > LINE_BYTES:
+                    lines.append(self.pending)
+                    self.pending = b""
+                for line in lines:
+                    self._line(line)
+
+            def _line(self, data):
+                data = data.rstrip(b"\r")
+                data = ESCAPES.sub(b"", data[data.rfind(b"\r") + 1 :])
+                if len(data) > LINE_BYTES:
+                    data = data[:LINE_BYTES] + b" [%d more bytes]" % (len(data) - LINE_BYTES)
+                text = data.decode("utf-8", "replace")
+                if not text.strip():
+                    self.blanks += 1
+                    return
+                bar = BAR.fullmatch(text) if len(text) <= BAR_LENGTH and "%|" in text else None
+                if bar is None:
+                    self._show_bars()
+                    self._show(text, len(data) + 1)
+                    return
+                key = (bar["desc"], bar["total"])
+                percent = int(bar["percent"])
+                last = self.bars.get(key) or self.shown_bars.get(key)
+                if last is not None and percent < last[0]:
+                    # The same kind of bar again, from its start: show the last one as it ended.
+                    if key in self.bars:
+                        self._show_bar(key)
+                    self.shown_bars.pop(key, None)
+                if key not in self.bars and len(self.bars) >= BARS:
+                    self._show_bar(next(iter(self.bars)))
+                self.bars[key] = (percent, bar["n"], text, len(data) + 1)
+
+            def _show_bar(self, key):
+                percent, n, text, size = self.bars.pop(key)
+                if self.shown_bars.get(key) != (percent, n):
+                    self.shown_bars.pop(key, None)
+                    self.shown_bars[key] = (percent, n)
+                    while len(self.shown_bars) > 4 * BARS:
+                        self.shown_bars.pop(next(iter(self.shown_bars)))
+                    self._keep(text, size)
+
+            def _show_bars(self):
+                """Shows the progress bars, as they last looked, once their redraws end."""
+                if self.bars:
+                    # The blank lines before, between and after a bar's redraws aren't shown.
+                    self.blanks = 0
+                while self.bars:
+                    self._show_bar(next(iter(self.bars)))
+
+            def _show(self, text, size):
+                """Shows a line, after the blank lines before it."""
+                self._show_blanks()
+                self._keep(text, size)
+
+            def _show_blanks(self):
+                for _ in range(self.blanks):
+                    self._keep("", 1)
+                self.blanks = 0
+
+            def _keep(self, text, size):
+                if self.shown < SHOWN_BYTES:
+                    self.shown += size
+                    self.show(text, prefix=PREFIX)
+                    if self.shown >= SHOWN_BYTES:
+                        self.show(
+                            f"ComfyUI's log has grown by {size_text(SHOWN_BYTES)} here. Its last "
+                            f"{size_text(TAIL_BYTES)} are shown at the end."
+                        )
+                    return
+                self.tail.append((text, size))
+                self.tail_bytes += size
+                while self.tail_bytes > TAIL_BYTES and len(self.tail) > 1:
+                    _, dropped = self.tail.popleft()
+                    self.tail_bytes -= dropped
+                    self.left_out += dropped
+
+            def close(self):
+                """Shows the rest of the log once it's quiet, and saves where this action stopped."""
+                try:
+                    quiet = time.monotonic()
+                    end = quiet + SETTLE_SECONDS
+                    while time.monotonic() < end:
+                        if self.read():
+                            quiet = time.monotonic()
+                        elif time.monotonic() - quiet >= QUIET_SECONDS:
+                            break
+                        time.sleep(0.05)
+                    if self.pending:
+                        self._line(self.pending)
+                        self.pending = b""
+                    self._show_bars()
+                    self._show_blanks()
+                    if self.left_out:
+                        self.show(f"[{size_text(self.left_out)} of ComfyUI's log left out]")
+                    while self.tail:
+                        self.show(self.tail.popleft()[0], prefix=PREFIX)
+                    temporary = self.state + ".tmp"
+                    with open(temporary, "w", encoding="utf-8") as f:
+                        json.dump({"path": self.path, "offset": self.offset}, f)
+                    os.replace(temporary, self.state)
+                finally:
+                    if self.file is not None:
+                        self.file.close()
+                        self.file = None
+
+            def show_rest(self):
+                """
+                Shows the rest of the log, and saves where this action stopped. Returns whether it showed
+                all of it.
+                """
+                return self._safely(self.close) and not self.left_out
+
+            def follow(self):
+                """Shows the log as ComfyUI writes it, from a thread, until stop()."""
+                if self.path is not None and self.thread is None:
+                    self.thread = threading.Thread(target=self._follow, daemon=True)
+                    self.thread.start()
+
+            def stop(self, timeout=10):
+                """Shows the rest of the log, and stops following it. Can be called again."""
+                self.stopping.set()
+                if self.thread is not None and self.thread is not threading.current_thread():
+                    self.thread.join(timeout)
+
+            def _follow(self):
+                while not self.stopping.wait(POLL_SECONDS) and self._safely(self.read):
+                    pass
+                self._safely(self.close)
+
+            def _safely(self, step):
+                """Runs a step. A log that can't be read is reported once, and isn't read again."""
+                if self.path is None:
+                    return False
+                try:
+                    step()
+                    return True
+                except Exception as e:
+                    self.path = None
+                    self.show(f"Couldn't show the rest of ComfyUI's log: {e}")
+                    return False
+
+
+        def start(session_dir, port):
+            """
+            Saves where ComfyUI's log is, then shows what it has so far. Returns whether it showed all of
+            it.
+            """
+            result = subprocess.run(
+                [
+                    "comfy", "--skip-prompt", "--json", "--workspace", os.environ["COMFYUI_LOCATION"],
+                    "logs", "--port", port, "--tail", "1",
+                ],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=120,
+            )
+            path = None
+            for line in result.stdout.split("\n"):
+                try:
+                    data = json.loads(line)["data"]
+                except (ValueError, KeyError, TypeError):
+                    continue
+                # Only this port's log, not one that comfy-cli falls back to, such as ComfyUI-Manager's.
+                if isinstance(data, dict) and data.get("source") == "explicit_port":
+                    path = data.get("path")
+            if not isinstance(path, str) or not path:
+                diagnostic(
+                    f"comfy logs didn't say where the log of ComfyUI on port {port} is, so the job's "
+                    "log doesn't show what ComfyUI prints."
+                )
+                return False
+            with open(os.path.join(session_dir, STATE), "w", encoding="utf-8") as f:
+                json.dump({"path": path, "offset": 0}, f)
+            diagnostic(f"ComfyUI's log, from {path!r}:")
+            return ServerLog(session_dir).show_rest()
+
+
+        def remove(session_dir, port, workspace):
+            """
+            Removes ComfyUI's log once ComfyUI is stopped, so the logs of a worker's sessions don't pile
+            up in its ComfyUI folder: only the file that comfy launch wrote for this session's port, in
+            the user folder of the ComfyUI it ran, the workspace.
+            """
+            path, _ = saved_place(session_dir)
+            if path is None or os.path.basename(path) != f"comfyui_{port}.log":
+                return
+            folder = os.path.join(workspace, "user")
+            if os.path.realpath(os.path.dirname(path)) != os.path.realpath(folder):
+                return
+            try:
+                if not stat.S_ISREG(os.lstat(path).st_mode):
+                    return
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+
+        def main(argv):
+            """
+            start PORT and rest show the log, and remove PORT removes it. start exits with 1 when it
+            couldn't show all of the log, so the Enter script shows another part of it, and rest and
+            remove always exit with 0.
+            """
+            for stream in (sys.stdout, sys.stderr):
+                stream.reconfigure(errors="backslashreplace")
+            command = argv[1:2]
+            if command not in (["start"], ["rest"], ["remove"]) or len(argv) != (
+                2 if command == ["rest"] else 3
+            ):
+                print("usage: comfyui_server_log.py start PORT | rest | remove PORT", file=sys.stderr)
+                return 2
+            try:
+                if command == ["start"]:
+                    return 0 if start(os.environ["COMFYUI_SESSION_DIR"], argv[2]) else 1
+                if command == ["rest"]:
+                    ServerLog(os.environ["COMFYUI_SESSION_DIR"]).show_rest()
+                else:
+                    remove(os.environ["COMFYUI_SESSION_DIR"], argv[2], os.environ["COMFYUI_LOCATION"])
+            except Exception as e:
+                diagnostic(f"Couldn't {'remove' if command == ['remove'] else 'show'} ComfyUI's log: {e}")
+                return 1 if command == ["start"] else 0
+            return 0
+
+
+        if __name__ == "__main__":
+            sys.exit(main(sys.argv))
     - name: Exit
       filename: exit-comfyui-server.sh
       type: TEXT
@@ -703,7 +1135,21 @@ jobEnvironments:
         if [ -z "${COMFYUI_PORT:-}" ]; then
             exit 0
         fi
+        SERVER_LOG="${COMFYUI_SESSION_DIR:-}/comfyui_server_log.py"
+        # The rest of ComfyUI's log, such as what it printed after the session's last task.
+        if [ -f "$SERVER_LOG" ]; then
+            python -I "$SERVER_LOG" rest
+        fi
         comfy --skip-prompt stop --port "$COMFYUI_PORT" 2>&1 | diagnostics
+        STOPPED=$?
+        # Once ComfyUI is stopped, what it logged as it stopped, then the log itself, so the logs of
+        # the worker's sessions don't pile up in its ComfyUI folder. It's kept when ComfyUI might
+        # still be running.
+        if [ "$STOPPED" -eq 0 ] && [ -f "$SERVER_LOG" ]; then
+            python -I "$SERVER_LOG" rest
+            python -I "$SERVER_LOG" remove "$COMFYUI_PORT"
+        fi
+        exit "$STOPPED"
 
 steps:
 - name: RunWorkflow
@@ -725,6 +1171,7 @@ steps:
       type: TEXT
       data: |
         import atexit
+        import importlib.util
         import json
         import os
         import re
@@ -733,7 +1180,14 @@ steps:
         import subprocess
         import sys
         import tempfile
+        import threading
+        import time
         import urllib.request
+
+        # What the task prints can't stop it on a worker whose locale can't encode all of it, such
+        # as a prompt's non-ASCII text in comfy run's output.
+        for stream in (sys.stdout, sys.stderr):
+            stream.reconfigure(errors="backslashreplace")
 
         PORT = os.environ["COMFYUI_PORT"]
         # The task's value of each list it runs as tasks, by task parameter, such as text=2. The
@@ -754,13 +1208,26 @@ steps:
         MAX_SUFFIX_BYTES = 100
         WORKFLOW_TIMEOUT = int(os.environ["COMFYUI_WORKFLOW_TIMEOUT"])
         SERVER = ["--where", "local", "--host", "127.0.0.1", "--port", PORT]
+        # Threads print the task's output too: what comfy prints, and ComfyUI's log. Each line is
+        # written whole, under this lock. It's reentrant, since a canceled task's handler can run
+        # while the main thread prints.
+        OUTPUT = threading.RLock()
 
 
-        def diagnostic(text, *, file=sys.stdout):
+        def say(line, *, file=sys.stdout):
+            """Prints one line of the task's output."""
+            with OUTPUT:
+                file.write(line + "\n")
+                file.flush()
+
+
+        def diagnostic(text, *, file=sys.stdout, prefix="comfy: "):
             # Keep every physical log line short: OpenJD can split long lines into records.
-            for line in str(text).replace("\r", "\\r").split("\n"):
-                for offset in range(0, max(1, len(line)), 4088):
-                    print("comfy: " + line[offset:offset + 4088], file=file, flush=True)
+            width = 4095 - len(prefix)
+            with OUTPUT:
+                for line in str(text).replace("\r", "\\r").split("\n"):
+                    for offset in range(0, max(1, len(line)), width):
+                        say(prefix + line[offset:offset + width], file=file)
 
 
         # The task's values or workflow aren't the ones the ComfyUI Submitter makes, such as an edited
@@ -769,13 +1236,23 @@ steps:
             "This task's values don't match its workflow. Submit the workflow again from ComfyUI's "
             "Deadline Cloud panel."
         )
+        # ComfyUI's own log, which the task shows as ComfyUI writes it. See open_server_log().
+        SERVER_LOG = None
+
+
+        def stop_server_log(timeout=10):
+            """Shows the rest of ComfyUI's log, and stops following it."""
+            if SERVER_LOG is not None:
+                SERVER_LOG.stop(timeout)
 
 
         def fail(message):
             # Error messages can contain paths or command output with line breaks.
             message = json.dumps(str(message), ensure_ascii=True)[1:-1]
             limit = 4096 - len("openjd_fail: ") - 1
-            print("openjd_fail: " + message[:limit], flush=True)
+            # What ComfyUI logged, such as why a node failed, goes above the failure.
+            stop_server_log()
+            say("openjd_fail: " + message[:limit])
             if len(message) > limit:
                 diagnostic(message[limit:])
             sys.exit(1)
@@ -792,11 +1269,11 @@ steps:
             TASK_VALUES[name] = value
 
 
-        def interrupt():
+        def interrupt(timeout=30):
             """Stops the running prompt, so the session's next task doesn't wait behind it."""
             try:
                 request = urllib.request.Request(f"http://127.0.0.1:{PORT}/interrupt", data=b"", method="POST")
-                urllib.request.urlopen(request, timeout=30).close()
+                urllib.request.urlopen(request, timeout=timeout).close()
             except OSError as e:
                 diagnostic(f"Couldn't interrupt the workflow: {e}")
 
@@ -825,44 +1302,180 @@ steps:
             )
 
 
-        def comfy_run(*args, timeout=None):
-            try:
-                result = subprocess.run(
-                    ["comfy", "--skip-prompt", "run", *args, *SERVER, "--json"],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=timeout,
+        # The comfy command that's running, which a canceled task stops.
+        running = None
+
+
+        class Comfy:
+            """
+            A comfy command, whose output reaches the task log a line at a time, as comfy prints it.
+            Threads read its stdout and stderr, so neither pipe fills up, and keep its result.
+            """
+
+            def __init__(self, *args):
+                global running
+                self.envelope = None
+                self.readers = []
+                # The readers that are printing a line, which can wait for the task's log to take it.
+                self.printing = set()
+                self.process = subprocess.Popen(
+                    ["comfy", "--skip-prompt", *args],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    # So what comfy-cli doesn't flush, such as a warning, isn't held until it exits.
+                    env={**os.environ, "PYTHONUNBUFFERED": "1"},
                 )
-            except subprocess.TimeoutExpired:
+                # Right away, so a canceled task stops comfy even before its readers start.
+                running = self
+                for pipe, file in ((self.process.stdout, sys.stdout), (self.process.stderr, sys.stderr)):
+                    reader = threading.Thread(target=self.read, args=(pipe, file), daemon=True)
+                    self.readers.append(reader)
+                    reader.start()
+
+            def read(self, pipe, file):
+                # comfy-cli writes each event on one line, with non-ASCII text unescaped. Split on
+                # newlines only: splitlines() also splits on characters such as U+2028, which can be
+                # inside a prompt, and that breaks the line's JSON.
+                with pipe:
+                    for data in pipe:
+                        line = data.decode("utf-8", "replace").rstrip("\r\n")
+                        # The result first, so a task log that's slow to take it can't lose it.
+                        if file is sys.stdout:
+                            try:
+                                event = json.loads(line)
+                            except ValueError:
+                                event = None
+                            if isinstance(event, dict) and event.get("type") == "envelope":
+                                self.envelope = event
+                        self.printing.add(threading.current_thread())
+                        try:
+                            diagnostic(line, file=file)
+                        finally:
+                            self.printing.discard(threading.current_thread())
+
+            def wait(self, timeout=None):
+                """Waits for comfy to end, for at most timeout seconds. Returns whether it ended."""
+                end = None if timeout is None else time.monotonic() + timeout
+                while True:
+                    # Short waits, which a canceled task's handler doesn't wait behind to stop comfy.
+                    left = 1 if end is None else min(1, max(0, end - time.monotonic()))
+                    try:
+                        self.process.wait(left)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if end is not None and time.monotonic() >= end:
+                            return False
+                self.join()
+                return True
+
+            def stop(self, timeout=5):
+                """Stops comfy, and shows the rest of what it printed, for at most about 2 * timeout seconds."""
+                self.process.kill()
+                try:
+                    self.process.wait(timeout)
+                except subprocess.TimeoutExpired:
+                    pass
+                self.join(timeout, patient=False)
+
+            def join(self, timeout=5, patient=True):
+                """
+                Waits for the rest of what comfy printed. A process that comfy started could keep its
+                pipes open, so this waits at most timeout seconds for them to close. When patient, it
+                also waits as long as the task's log takes what comfy printed, however slowly, so
+                comfy's result isn't lost.
+                """
+                end = time.monotonic() + timeout
+                for reader in self.readers:
+                    while reader.is_alive():
+                        if patient and reader in self.printing:
+                            end = time.monotonic() + timeout
+                        elif time.monotonic() >= end:
+                            break
+                        reader.join(0.1)
+
+
+        def comfy_run(*args, timeout=None):
+            global running
+            command = Comfy("run", *args, *SERVER, "--json")
+            if not command.wait(timeout):
+                command.stop()
                 interrupt()
                 fail(f"The workflow didn't finish within the Workflow Timeout of {timeout} seconds.")
-            envelope = None
-            # comfy-cli writes each event on one line, with non-ASCII text unescaped. Split on
-            # newlines only: splitlines() also splits on characters such as U+2028, which can be
-            # inside a prompt, and that breaks the line's JSON.
-            for line in result.stdout.split("\n"):
-                diagnostic(line)
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(event, dict) and event.get("type") == "envelope":
-                    envelope = event
-            if result.stderr:
-                diagnostic(result.stderr, file=sys.stderr)
+            running = None
+            envelope, returncode = command.envelope, command.process.returncode
             if envelope is None:
-                fail(f"comfy run printed no result (exit code {result.returncode}). See its output above.")
-            if result.returncode != 0 or not envelope.get("ok"):
+                fail(f"comfy run printed no result (exit code {returncode}). See its output above.")
+            if returncode != 0 or not envelope.get("ok"):
                 error = envelope.get("error") or {}
                 fail(
                     model_memory_hint(error)
-                    or f"comfy run failed: {error.get('code', result.returncode)} {error.get('message', '')}"
+                    or f"comfy run failed: {error.get('code', returncode)} {error.get('message', '')}"
                 )
             return envelope
 
 
+        def open_server_log():
+            """
+            ComfyUI's own log, read with the comfyui_server_log.py that the server environment copies
+            into the session. Without it, the task doesn't show the log.
+            """
+            session = os.environ.get("COMFYUI_SESSION_DIR", ".")
+            path = os.path.join(session, "comfyui_server_log.py")
+            if not os.path.isfile(path):
+                return None
+            try:
+                spec = importlib.util.spec_from_file_location("comfyui_server_log", path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module.ServerLog(session, show=diagnostic)
+            except Exception as e:
+                diagnostic(f"Couldn't show ComfyUI's log: {e}")
+                return None
+
+
+        # What ComfyUI logs reaches the task's log as ComfyUI writes it, and the rest when the task
+        # ends, including when it fails, times out or is canceled.
+        SERVER_LOG = open_server_log()
+        if SERVER_LOG is not None:
+            SERVER_LOG.follow()
+            atexit.register(stop_server_log)
+
+        # This task's folders, removed when it ends, including when it's canceled.
+        task_folders = []
+
+
+        def remove_task_folders():
+            for folder in task_folders:
+                shutil.rmtree(folder, ignore_errors=True)
+
+
+        atexit.register(remove_task_folders)
+
+
+        def canceled(signal_number, frame):
+            """
+            Deadline Cloud asks a canceled task to stop: stop the workflow, show the rest of what comfy
+            run and ComfyUI printed, and clean up. Deadline Cloud kills the task 30 seconds later, so
+            each step waits only a few seconds, however ComfyUI answers: about 15 at most.
+            """
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            try:
+                if running is not None:
+                    running.stop(timeout=2)
+                interrupt(timeout=5)
+                remove_task_folders()
+                stop_server_log(timeout=5)
+                say("openjd_fail: The task was canceled.")
+            finally:
+                os._exit(1)
+
+
+        # From before the workflow's preview, which runs comfy too.
+        signal.signal(signal.SIGTERM, canceled)
+
+
         # Convert the workflow to API format. comfy-cli accepts both formats, and converts
         # UI-format workflows using the running server's node definitions.
-        print("openjd_status: Preparing the workflow", flush=True)
+        say("openjd_status: Preparing the workflow")
         preview = comfy_run("--workflow", os.environ["COMFYUI_WORKFLOW_FILE"], "--print-prompt")
         workflow = (preview.get("data") or {}).get("prompt")
         if not isinstance(workflow, dict) or not workflow:
@@ -891,27 +1504,6 @@ steps:
             )
 
 
-        # This task's folders, removed when it ends, including when it's canceled.
-        task_folders = []
-
-
-        def remove_task_folders():
-            for folder in task_folders:
-                shutil.rmtree(folder, ignore_errors=True)
-
-
-        atexit.register(remove_task_folders)
-
-
-        def canceled(signal_number, frame):
-            """Deadline Cloud asks a canceled task to stop: stop the workflow and clean up."""
-            interrupt()
-            remove_task_folders()
-            print("openjd_fail: The task was canceled.", flush=True)
-            os._exit(1)
-
-
-        signal.signal(signal.SIGTERM, canceled)
         # Folders that a task killed before it cleaned up left in the session.
         if os.path.isdir(INPUT_DIR):
             for name in os.listdir(INPUT_DIR):
@@ -1045,7 +1637,7 @@ steps:
         # non-ASCII image names, add their numbers instead.
         if len(prefix_suffix.encode("utf-8")) > MAX_SUFFIX_BYTES:
             prefix_suffix = "_items-" + "-".join(str(numbers[name]) for name in TASK_VALUES)
-            print(f"Output files end in {prefix_suffix}, for " + ", ".join(TASK_VALUES) + ".", flush=True)
+            say(f"Output files end in {prefix_suffix}, for " + ", ".join(TASK_VALUES) + ".")
         # A prefix wired from another node gets them through ComfyUI's Concatenate Text node.
         can_concatenate = None
         for node_id, node in list(workflow.items()):
@@ -1078,7 +1670,7 @@ steps:
             json.dump(workflow, f, indent=2)
 
         label = ", ".join(f"{name}={value}" for name, value in chosen_values) or "the workflow"
-        print(f"openjd_status: Running the workflow with {label}", flush=True)
+        say(f"openjd_status: Running the workflow with {label}")
         before = {os.path.join(root, name) for root, _, names in os.walk(OUTPUT_DIR) for name in names}
         # The timeout is how long comfy run waits without hearing from ComfyUI. Its default of 120
         # seconds is shorter than loading a large model can take.
@@ -1086,6 +1678,9 @@ steps:
             "--workflow", task_workflow, "--wait", "--timeout", str(WORKFLOW_TIMEOUT),
             timeout=WORKFLOW_TIMEOUT,
         )
+        # What ComfyUI logged for the workflow, such as a LoRA or an embedding that it skipped, goes
+        # in this task's log before the outputs.
+        stop_server_log()
         outputs = sorted(
             os.path.relpath(path, OUTPUT_DIR)
             for root, _, names in os.walk(OUTPUT_DIR) for name in names

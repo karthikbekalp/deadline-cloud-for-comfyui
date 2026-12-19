@@ -14,12 +14,14 @@ import json
 import os
 import re
 import shlex
+import signal
 import socket
 import stat
 import subprocess
 import sys
 import textwrap
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -89,7 +91,60 @@ def environment_values(
     return {name: value.resolve(symtab=symbols) for name, value in environment.variables.items()}
 
 
-def run_task(
+def server_log_reader() -> str | None:
+    """The ServerLog file that the server environment copies into the session, if it has one."""
+    [environment] = TEMPLATE["jobEnvironments"]
+    files = [f for f in environment["script"]["embeddedFiles"] if f["name"] == "ServerLog"]
+    return files[0]["data"] if files else None
+
+
+# Where comfy launch --background writes ComfyUI's log, in the session.
+COMFYUI_LOG = Path("ComfyUI", "user", "comfyui_8188.log")
+
+
+def comfyui_log(session: Path, logged_before: bytes = b"") -> Path:
+    """
+    Sets up a session as the server environment leaves it: a ComfyUI log that holds
+    logged_before, which the server environment already showed, and the session's copy of the
+    ServerLog file, which reads on from there.
+    """
+    log = session / COMFYUI_LOG
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_bytes(logged_before)
+    reader = server_log_reader()
+    if reader is not None:
+        (session / "comfyui_server_log.py").write_text(reader, encoding="utf-8")
+    state = {"path": str(log), "offset": len(logged_before)}
+    (session / "comfyui-server-log.json").write_text(json.dumps(state), encoding="utf-8")
+    return log
+
+
+# What the stand-in comfy run reports as the workflow runs, and comfyui's lines in a task's log.
+PROGRESS = '"value": 3, "max": 4'
+COMFYUI = "comfyui: "
+
+
+# A process that comfy starts, which keeps comfy's output open after comfy exits.
+LINGERING_CHILD = """import sys, time
+end = time.monotonic() + 60
+while time.monotonic() < end:
+    if sys.argv[1]:
+        print(sys.argv[1], file=sys.stderr, flush=True)
+    time.sleep(0.1)
+"""
+
+
+def end_child(tmp_path: Path) -> None:
+    """Stops the process that the stand-in comfy left running, if it did."""
+    pid = tmp_path / "child.pid"
+    if pid.exists():
+        try:
+            os.kill(int(pid.read_text()), signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def task_command(
     tmp_path: Path,
     workflow: dict,
     values: dict[str, str] | None = None,
@@ -104,14 +159,33 @@ def run_task(
     command_stderr: str = "",
     command_error: str = "",
     input_dir: Path | None = None,
-) -> tuple[int, str, dict]:
+    server_log: bytes | None = None,
+    logged_before: bytes | None = None,
+    stream: bool = False,
+    lingering_child: str | None = None,
+    patches: dict[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
     """
-    Runs the task script with the task's values, by task parameter, and returns its exit code,
-    its output and the workflow it ran. The stand-in comfy prints JSON with non-ASCII text
-    unescaped, as comfy-cli does, and logs its arguments to calls.jsonl. When it runs a workflow,
-    it also writes folders.json: what each Load Image (from Folder) node's folder, in the
-    session's input folder, holds then, by node ID. mode changes what it does: "no-envelope" prints no envelope, and "hang" never
-    finishes the run. input_dir is the job's mapped input directory.
+    The command and environment that run the task script with the task's values, by task
+    parameter. The stand-in comfy prints JSON with non-ASCII text unescaped, as comfy-cli does,
+    and logs its arguments to calls.jsonl. When it runs a workflow, it also writes folders.json:
+    what each Load Image (from Folder) node's folder, in the session's input folder, holds then,
+    by node ID. mode changes what it does: "no-envelope" prints no envelope, "hang" never
+    finishes the run, "progress-hang" reports progress and then never finishes, and
+    "preview-hang" never finishes printing the workflow. Those that never finish write their
+    process ID to comfy.pid. input_dir is the job's mapped input directory.
+
+    With logged_before, the session starts with a ComfyUI log that holds it, which the server
+    environment showed, as comfyui_log() sets it up. Without it, the task runs in the session
+    as the last one left it. The stand-in adds server_log to the log as it runs the workflow.
+    With stream, the stand-in waits up to 10 s for its progress, and the first line of
+    server_log, to show in task.log, which the test writes the task's output to as OpenJD reads
+    it, and fails the run if they don't.
+
+    With lingering_child, the stand-in's comfy run starts a process that outlives it, with its
+    stdout and stderr, and writes its process ID to child.pid. The process prints
+    lingering_child, when it isn't empty, to stderr every 0.1 s, for 60 s. end_child() stops it.
+    patches adds code to the task script, before the text it's keyed by.
     """
     for name in ("bin", output_dir_name, "run"):
         (tmp_path / name).mkdir(exist_ok=True)
@@ -120,8 +194,13 @@ def run_task(
     (tmp_path / "comfyui" / "input").mkdir(parents=True, exist_ok=True)
     workflow_file = tmp_path / "workflow_api.json"
     workflow_file.write_text(json.dumps(workflow))
+    if logged_before is not None:
+        comfyui_log(tmp_path, logged_before)
+    log = tmp_path / COMFYUI_LOG
+    first_line = (server_log or b"").split(b"\n")[0].decode("utf-8", "replace")
     ran = tmp_path / "ran.json"
     stand_in = tmp_path / "comfy.py"
+    # It doesn't flush what it prints: the task makes comfy's output unbuffered.
     stand_in.write_text(textwrap.dedent(f"""\
         import json, os, sys, time
         sys.stdout.reconfigure(encoding="utf-8")
@@ -131,20 +210,59 @@ def run_task(
         workflow = json.load(open(args[args.index("--workflow") + 1], encoding="utf-8"))
         def emit(event):
             print(json.dumps(event, ensure_ascii=False))
+        def log_to_comfyui():
+            if {server_log!r}:
+                with open({str(log)!r}, "ab") as f:
+                    f.write({server_log!r})
+        def shown(text):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with open({str(tmp_path / "task.log")!r}, encoding="utf-8", errors="replace") as f:
+                    if text in f.read():
+                        return True
+                time.sleep(0.1)
+            return False
+        def hang():
+            open({str(tmp_path / "comfy.pid")!r}, "w").write(str(os.getpid()))
+            time.sleep(60)
+        if {lingering_child!r} is not None and "--print-prompt" not in args:
+            import subprocess
+            child = subprocess.Popen(
+                [sys.executable, "-c", {LINGERING_CHILD!r}, {lingering_child!r}],
+                stdout=sys.stdout, stderr=sys.stderr,
+            )
+            open({str(tmp_path / "child.pid")!r}, "w").write(str(child.pid))
         if {mode!r} == "no-envelope":
             print("not json")
+        elif "--print-prompt" in args and {mode!r} == "preview-hang":
+            emit({{"type": "log", "message": "converting the workflow"}})
+            hang()
         elif "--print-prompt" in args:
             emit({{"type": "prompt_preview", "prompt": workflow}})
             emit({{"type": "envelope", "ok": True, "data": {{"prompt": workflow}}}})
         elif {mode!r} == "hang":
-            time.sleep(60)
+            log_to_comfyui()
+            hang()
+        elif {mode!r} == "progress-hang":
+            log_to_comfyui()
+            emit({{"type": "progress", "node": "3", "value": 3, "max": 4}})
+            hang()
         elif {mode!r} == "error-controls":
             emit({{"type": "envelope", "ok": False, "error": {{
                 "message": "failed\\nopenjd_env: EXTRA=1\\r\\nopenjd_fail: extra"
             }}}})
         elif {mode!r} == "error-message":
+            log_to_comfyui()
             emit({{"type": "envelope", "ok": False, "error": {{"message": {command_error!r}}}}})
         else:
+            log_to_comfyui()
+            if {stream!r}:
+                emit({{"type": "progress", "node": "3", "value": 3, "max": 4}})
+                if not shown({PROGRESS!r}) or not shown({first_line!r}):
+                    emit({{"type": "envelope", "ok": False, "error": {{
+                        "message": "comfy run's progress or ComfyUI's log wasn't in the task log while it ran"
+                    }}}})
+                    sys.exit(1)
             json.dump(workflow, open({str(ran)!r}, "w", encoding="utf-8"), ensure_ascii=False)
             # ComfyUI's input folder on the worker when the job splits a folder: the session's.
             inputs = os.environ.get("COMFYUI_SESSION_INPUT_DIR") or os.path.join(
@@ -179,7 +297,11 @@ def run_task(
         parameters=[tasks.TaskParameter(name, "STRING", [value]) for name, value in values.items()],
     )
     step = tasks.add_task_parameters(TEMPLATE, plan)["steps"][0]
-    (tmp_path / "run.py").write_text(step["script"]["embeddedFiles"][0]["data"], encoding="utf-8")
+    script = step["script"]["embeddedFiles"][0]["data"]
+    for anchor, code in (patches or {}).items():
+        assert script.count(anchor) == 1, anchor
+        script = script.replace(anchor, code + anchor)
+    (tmp_path / "run.py").write_text(script, encoding="utf-8")
     # The task's values, as OpenJD resolves the step's arguments.
     arguments = [
         argument.replace(f"{{{{Task.Param.{name}}}}}", value)
@@ -200,18 +322,46 @@ def run_task(
             WorkflowTimeout=str(workflow_timeout),
         ),
     }
-    result = subprocess.run(
-        [sys.executable, str(tmp_path / "run.py"), *arguments],
-        cwd=tmp_path / "run",
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
+    return [sys.executable, str(tmp_path / "run.py"), *arguments], env
+
+
+def run_task(
+    tmp_path: Path, *args: Any, stream: bool = False, **kwargs: Any
+) -> tuple[int, str, dict]:
+    """
+    Runs the task script, as task_command() sets it up, and returns its exit code, its output and
+    the workflow it ran. With stream, its output goes to task.log as it prints it, as OpenJD
+    reads it, and the output returned is what task.log holds.
+    """
+    command, env = task_command(tmp_path, *args, stream=stream, **kwargs)
+    task_log = tmp_path / "task.log"
+    task_log.write_bytes(b"")
+    if stream:
+        with task_log.open("wb") as f:
+            returncode = subprocess.run(
+                command,
+                cwd=tmp_path / "run",
+                env=env,
+                stdout=f,
+                stderr=subprocess.STDOUT,
+                check=False,
+            ).returncode
+        output = task_log.read_text(encoding="utf-8")
+    else:
+        completed = subprocess.run(
+            command,
+            cwd=tmp_path / "run",
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        returncode, output = completed.returncode, completed.stdout + completed.stderr
+    ran = tmp_path / "ran.json"
     workflow_ran = json.loads(ran.read_text(encoding="utf-8")) if ran.exists() else {}
     ran.unlink(missing_ok=True)
-    return result.returncode, result.stdout + result.stderr, workflow_ran
+    return returncode, output, workflow_ran
 
 
 def without_named_marker(workflow: dict) -> dict:
@@ -527,21 +677,46 @@ def run_enter(
     log_output: str = "",
     stop_output: str = "",
     stats_output: str = "{}",
+    server_log: bytes | None = None,
+    log_source: str = "explicit_port",
+    ready: bool = True,
+    launch_exit_code: int = 0,
+    server_log_argument: bool = True,
     **parameters: str,
 ) -> tuple[subprocess.CompletedProcess, list[str]]:
-    """Run the whole Enter script with stand-in comfy and curl commands, without a listener."""
+    """
+    Run the whole Enter script with stand-in comfy and curl commands, without a listener. With
+    server_log, comfy launch writes it to ComfyUI's log, as ComfyUI does as it starts, and comfy
+    logs says where the log is, with log_source as the kind of log it found. comfy launch exits
+    with launch_exit_code, as it does when ComfyUI stops before it's ready. Without ready,
+    ComfyUI never answers. Without server_log_argument, the Enter action gets the arguments of a
+    template from before the ServerLog file.
+    """
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     calls = tmp_path / "launch_calls.jsonl"
     stand_in = tmp_path / "comfy.py"
     stand_in.write_text(textwrap.dedent(f"""\
-        import json, sys
+        import json, os, sys
         with open({str(calls)!r}, "a") as f:
             f.write(json.dumps(sys.argv[1:]) + "\\n")
+        # The last --port, which ComfyUI uses.
+        ports = [value for option, value in zip(sys.argv, sys.argv[1:]) if option == "--port"]
+        port = ports[-1] if ports else ""
+        log = os.path.join({str(tmp_path / "ComfyUI" / "user")!r}, f"comfyui_{{port}}.log")
+        server_log = {server_log!r}
         if "logs" in sys.argv:
-            print(json.dumps({{"data": {{"lines": [{log_output!r}]}}}}))
+            data = {{"lines": [{log_output!r}]}}
+            if server_log is not None:
+                data.update(path=log, source={log_source!r})
+            print(json.dumps({{"type": "envelope", "ok": True, "data": data}}))
         elif "launch" in sys.argv:
+            if server_log is not None:
+                os.makedirs(os.path.dirname(log), exist_ok=True)
+                with open(log, "wb") as f:
+                    f.write(server_log)
             print({launch_output!r})
+            sys.exit({launch_exit_code!r})
         elif "stop" in sys.argv:
             print({stop_output!r})
             print({stop_output!r}, file=sys.stderr)
@@ -552,11 +727,27 @@ def run_enter(
     )
     comfy.chmod(0o755)
     curl = bin_dir / "curl"
-    curl.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(stats_output)}\n")
+    curl.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(stats_output)}\n"
+        if ready
+        else "#!/bin/sh\nexit 7\n"
+    )
     curl.chmod(0o755)
     (bin_dir / "python").symlink_to(sys.executable)
+    # The files that OpenJD writes for the Enter action's arguments.
+    files = tmp_path / "files"
+    files.mkdir(exist_ok=True)
+    arguments = []
+    for name, data in (
+        ("CheckRequirements", _environment_file("CheckRequirements")),
+        ("ServerLog", server_log_reader() or ""),
+    ):
+        if name == "ServerLog" and not server_log_argument:
+            continue
+        (files / name).write_text(data, encoding="utf-8")
+        arguments.append(str(files / name))
     result = subprocess.run(
-        ["bash", "-c", enter_script()],
+        ["bash", "-c", enter_script(), "Enter", *arguments],
         cwd=tmp_path,
         env={
             **os.environ,
@@ -703,9 +894,16 @@ def test_a_job_that_splits_value_nodes_alone_reads_the_input_directory(tmp_path)
     assert not list((session / "comfyui" / "input").iterdir())
 
 
+def assert_refused(result: subprocess.CompletedProcess) -> None:
+    """The Enter script refused its Extra ComfyUI Arguments: it failed with exit code 1 and one
+    failure, its own, not as a ComfyUI that stopped as it started."""
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert_bounded_diagnostics(result.stdout, failures=1)
+
+
 def test_enter_rejects_unclosed_argument_quotes_before_launching(tmp_path):
     result, args = run_enter(tmp_path, ComfyUIArgs='--name "unfinished')
-    assert result.returncode != 0
+    assert_refused(result)
     assert "openjd_fail: Invalid Extra ComfyUI Arguments" in result.stdout
     assert args == []
 
@@ -742,7 +940,9 @@ def test_enter_keeps_the_required_server_arguments_authoritative(tmp_path, extra
     parser.add_argument("--base-directory")
     parser.add_argument("--input-directory")
     parser.add_argument("--output-directory")
+    parser.add_argument("--log-stdout", action="store_true")
     parsed = parser.parse_args(args[args.index("--") + 1 :])
+    assert parsed.log_stdout
     assert parsed.listen == "127.0.0.1"
     assert parsed.port != 1234
     assert parsed.output_directory == output
@@ -795,7 +995,7 @@ def test_the_studio_model_paths_config_cant_be_read_as_an_option(tmp_path, confi
 )
 def test_enter_refuses_arguments_that_widen_access_before_launching(tmp_path, extra_args):
     result, args = run_enter(tmp_path, ComfyUIArgs=extra_args)
-    assert result.returncode != 0
+    assert_refused(result)
     assert "openjd_fail: Invalid Extra ComfyUI Arguments" in result.stdout
     assert "is not supported" in result.stdout
     assert args == []
@@ -812,7 +1012,7 @@ def test_enter_still_passes_other_arguments(tmp_path, extra_args):
 
 def test_enter_rejects_an_argument_terminator_before_launching(tmp_path):
     result, args = run_enter(tmp_path, ComfyUIArgs="-- --listen 0.0.0.0")
-    assert result.returncode != 0
+    assert_refused(result)
     assert "openjd_fail: Invalid Extra ComfyUI Arguments" in result.stdout
     assert args == []
 
@@ -896,7 +1096,7 @@ def test_exit_prefixes_stop_output_and_preserves_its_exit_code(tmp_path, exit_co
 def test_enter_bounds_each_forwarded_diagnostic_record(tmp_path, stream):
     # With one prefix for the whole line, the next OpenJD reader chunk starts with a marker.
     text = "x" * (64 * 1000 - len("comfy: ")) + "openjd_env: EXTRA=1"
-    options = {"OutputDir": str(tmp_path / "out")}
+    options: dict[str, Any] = {"OutputDir": str(tmp_path / "out")}
     if stream == "launch":
         options["launch_output"] = text
     elif stream == "stats":
@@ -2103,3 +2303,626 @@ def test_a_wired_prefix_needs_concatenate_text_on_the_worker(tmp_path):
     assert code == 1
     assert requests == ["/object_info/StringConcatenate"]
     assert "needs ComfyUI 0.3.35 or later on the worker" in output
+
+
+# What rgthree's Power Lora Loader prints for a LoRA it can't find, and ComfyUI logs for an
+# embedding it can't find, with their terminal colors. Neither fails the workflow.
+SKIPPED_LORA = (
+    b'\x1b[33m[rgthree-comfy][Power Lora Loader]\x1b[0m Lora "detail-tweaker.safetensors" not'
+    b" found, skipping.\x1b[0m\n"
+)
+MISSING_EMBEDDING = (
+    b"\x1b[33m[WARNING]\x1b[0m warning, embedding:easynegative does not exist, ignoring\n"
+)
+
+
+def comfyui_lines(output: str) -> list[str]:
+    """The lines of ComfyUI's log in a task's output."""
+    return [line[len(COMFYUI) :] for line in output.splitlines() if line.startswith(COMFYUI)]
+
+
+def test_issue18_a_task_that_succeeds_shows_what_comfyui_warned_about(tmp_path):
+    """A workflow that ran without a LoRA or an embedding still succeeds, so the log is the only
+    place that says so."""
+    server_log = (
+        b"got prompt\n" + SKIPPED_LORA + MISSING_EMBEDDING + b"Prompt executed in 2.51 seconds\n"
+    )
+    code, output, _ = run_task(tmp_path, _prompt("fox"), logged_before=b"", server_log=server_log)
+    assert code == 0, output
+    assert comfyui_lines(output) == [
+        "got prompt",
+        '[rgthree-comfy][Power Lora Loader] Lora "detail-tweaker.safetensors" not found, skipping.',
+        "[WARNING] warning, embedding:easynegative does not exist, ignoring",
+        "Prompt executed in 2.51 seconds",
+    ]
+    # Before the task's outputs, and with comfy run's own lines unchanged.
+    assert output.index("comfyui: Prompt executed") < output.index("Finished the workflow")
+    assert any(
+        json.loads(line[len("comfy: ") :]).get("type") == "envelope"
+        for line in output.splitlines()
+        if line.startswith("comfy: {")
+    )
+    assert_bounded_diagnostics(output)
+
+
+def test_issue18_a_failed_task_logs_the_comfyui_servers_log(tmp_path):
+    """controlnet_aux's lazily imported timm, as ComfyUI logs it, reaches the session log."""
+    code, output, _ = run_task(
+        tmp_path,
+        _prompt("fox"),
+        mode="error-message",
+        command_error="Prompt execution failed",
+        logged_before=b"",
+        server_log=b"ModuleNotFoundError: No module named 'timm'\nopenjd_fail: from the log\n",
+    )
+    assert code == 1
+    assert "No module named 'timm'" in output, output
+    # Above the task's failure, which it explains.
+    assert output.index("No module named 'timm'") < output.index("openjd_fail: comfy run failed")
+    # The log is the pack's text, so it's diagnostics, never OpenJD commands.
+    assert "comfyui: openjd_fail: from the log" in output
+    assert_bounded_diagnostics(output, failures=1)
+
+
+def test_issue18_a_timed_out_task_logs_the_comfyui_servers_log(tmp_path):
+    code, output, _ = run_task(
+        tmp_path,
+        _prompt("fox"),
+        mode="hang",
+        workflow_timeout=2,
+        logged_before=b"",
+        server_log=b"No onnxruntime backend found.\n",
+    )
+    assert code == 1
+    assert "comfyui: No onnxruntime backend found." in output, output
+    assert output.index("No onnxruntime backend found.") < output.index(
+        "openjd_fail: The workflow didn't finish within the Workflow Timeout of 2 seconds."
+    )
+    assert_bounded_diagnostics(output, failures=1)
+    # comfy run is stopped, not left to wait for the workflow.
+    assert_ended(int((tmp_path / "comfy.pid").read_text()))
+
+
+def test_issue18_comfyuis_log_reaches_the_task_log_while_the_workflow_runs(tmp_path):
+    """The stand-in waits up to 10 s for what it logged to show in the task's output, and fails
+    the run if it doesn't."""
+    code, output, _ = run_task(
+        tmp_path,
+        _prompt("fox"),
+        logged_before=b"",
+        server_log=b"Requested to load SDXL\n",
+        stream=True,
+    )
+    assert code == 0, output
+    assert output.index("comfyui: Requested to load SDXL") < output.index("Finished the workflow")
+
+
+def test_issue18_each_action_shows_what_comfyui_logged_since_the_last_one(tmp_path):
+    """The server environment showed ComfyUI's start-up. Each task shows what ComfyUI logged
+    after the last task, and the Exit script the rest, so each line shows once."""
+    startup = b"[Impact Subpack] ultralytics_bbox: /models/ultralytics/bbox\n"
+    code, first, _ = run_task(
+        tmp_path, _prompt("fox"), logged_before=startup, server_log=b"first task\n"
+    )
+    assert code == 0, first
+    assert comfyui_lines(first) == ["first task"]
+    code, second, _ = run_task(
+        tmp_path, _prompt("fox"), output_name="second.png", server_log=b"second task\n"
+    )
+    assert code == 0, second
+    assert comfyui_lines(second) == ["second task"]
+    log = tmp_path / COMFYUI_LOG
+    with log.open("ab") as f:
+        f.write(b"after the last task\n")
+    size = log.stat().st_size
+    result = run_exit(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert comfyui_lines(result.stdout) == ["after the last task"]
+    saved = json.loads((tmp_path / "comfyui-server-log.json").read_text(encoding="utf-8"))
+    assert saved == {"path": str(log), "offset": size}
+    # Then, with ComfyUI stopped, the log is removed.
+    assert not log.exists()
+
+
+def test_issue18_a_task_without_the_sessions_log_reader_runs_as_before(tmp_path):
+    """A session whose ComfyUI log wasn't found, for one, has no saved place to read from."""
+    code, output, _ = run_task(tmp_path, _prompt("fox"))
+    assert code == 0, output
+    assert not comfyui_lines(output)
+    assert "ComfyUI's log" not in output
+
+
+def test_issue27_comfy_runs_output_reaches_the_task_log_while_it_runs(tmp_path):
+    """The stand-in waits up to 10 s for its progress line to show in the task's output, written
+    to a file as OpenJD reads a pipe, and fails the run if it doesn't."""
+    code, output, _ = run_task(tmp_path, _prompt("fox"), stream=True)
+    assert code == 0, output
+    assert output.index(PROGRESS) < output.index("Finished the workflow"), output
+
+
+def test_issue27_a_timed_out_runs_output_is_kept(tmp_path):
+    """The TimeoutExpired branch dropped what comfy run printed: here, how far the sampler got
+    before the run stopped."""
+    code, output, _ = run_task(tmp_path, _prompt("fox"), mode="progress-hang", workflow_timeout=2)
+    assert code == 1
+    assert "didn't finish within the Workflow Timeout of 2 seconds" in output, output
+    assert PROGRESS in output, output
+
+
+def _wait_for(path: Path, text: str, timeout: float = 30) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists() and text in path.read_text(encoding="utf-8", errors="replace"):
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"{text!r} isn't in {path}")
+
+
+def assert_ended(pid: int) -> None:
+    """The process has ended: the task stopped comfy, rather than leave it running."""
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def cancel_task(tmp_path: Path, text: str, *args: Any, **kwargs: Any) -> tuple[int, str, float]:
+    """
+    Runs the task script, as task_command() sets it up, and cancels it as Deadline Cloud does once
+    text is in its log: with SIGTERM (NOTIFY_THEN_TERMINATE). Returns its exit code, its log, and
+    how many seconds it took to end after the SIGTERM.
+    """
+    command, env = task_command(tmp_path, *args, **kwargs)
+    task_log = tmp_path / "task.log"
+    with task_log.open("wb") as f:
+        process = subprocess.Popen(
+            command, cwd=tmp_path / "run", env=env, stdout=f, stderr=subprocess.STDOUT
+        )
+        try:
+            _wait_for(task_log, text)
+            canceled = time.monotonic()
+            process.send_signal(signal.SIGTERM)
+            returncode = process.wait(60)
+            took = time.monotonic() - canceled
+        finally:
+            process.kill()
+    return returncode, task_log.read_text(encoding="utf-8"), took
+
+
+def test_issue18_a_canceled_task_logs_the_comfyui_servers_log(tmp_path):
+    """Deadline Cloud cancels a task with SIGTERM, then waits 30 s before it kills it. The task
+    stops comfy run, and shows the rest of what it and ComfyUI printed."""
+    code, output, _ = cancel_task(
+        tmp_path,
+        PROGRESS,
+        _prompt("fox"),
+        mode="progress-hang",
+        logged_before=b"",
+        server_log=b"No onnxruntime backend found.\n",
+    )
+    assert code == 1
+    assert output.splitlines()[-1] == "openjd_fail: The task was canceled.", output
+    assert "comfyui: No onnxruntime backend found." in output
+    # comfy run is stopped, not left to wait for the workflow.
+    assert_ended(int((tmp_path / "comfy.pid").read_text()))
+    assert_bounded_diagnostics(output, failures=1)
+
+
+def test_issue18_a_canceled_task_ends_well_within_the_notify_period(tmp_path):
+    """Deadline Cloud kills a canceled task 30 s after it asks it to stop, and then the task can't
+    say that it was canceled, or show the rest of ComfyUI's log. Here ComfyUI takes the request
+    to interrupt the workflow and never answers it."""
+    with socket.socket() as hung:
+        # Connections wait to be accepted, and never are.
+        hung.bind(("127.0.0.1", 0))
+        hung.listen(8)
+        code, output, took = cancel_task(
+            tmp_path,
+            PROGRESS,
+            _prompt("fox"),
+            mode="progress-hang",
+            port=hung.getsockname()[1],
+            logged_before=b"",
+            server_log=b"Requested to load SDXL\n",
+        )
+    assert code == 1
+    assert took < 15, output
+    assert "comfy: Couldn't interrupt the workflow" in output
+    assert "comfyui: Requested to load SDXL" in output
+    assert output.splitlines()[-1] == "openjd_fail: The task was canceled.", output
+    assert_ended(int((tmp_path / "comfy.pid").read_text()))
+
+
+def test_issue18_a_task_canceled_as_it_prepares_the_workflow_stops_comfy(tmp_path):
+    """The preview run, which converts the workflow, runs comfy too."""
+    code, output, _ = cancel_task(
+        tmp_path,
+        "converting the workflow",
+        _prompt("fox"),
+        mode="preview-hang",
+        logged_before=b"",
+    )
+    assert code == 1, output
+    assert output.splitlines()[-1] == "openjd_fail: The task was canceled.", output
+    assert_ended(int((tmp_path / "comfy.pid").read_text()))
+    assert_bounded_diagnostics(output, failures=1)
+
+
+@pytest.mark.parametrize("slow", ["each line", "the result"])
+def test_issue27_a_slow_task_log_doesnt_lose_comfy_runs_result(tmp_path, slow):
+    """The task's log can take what the task prints slowly, as when OpenJD's reader falls behind.
+    comfy run has exited by then, and printed its result: the task still reads it, rather than
+    fail with "comfy run printed no result"."""
+    lines = [f"line {number}" for number in range(12)]
+    command, env = task_command(tmp_path, _prompt("fox"), command_output="\n".join(lines))
+    script = tmp_path / "run.py"
+    text = script.read_text(encoding="utf-8")
+    anchor = "\n# The task's values or workflow aren't the ones"
+    # 0.5 s for each of comfy run's lines, or 6 s for its result, both longer than the 5 s that the
+    # task waits for comfy's pipes to close.
+    slow_log = textwrap.dedent(f"""
+        task_log_takes = diagnostic
+        results = []
+
+
+        def diagnostic(text, **kwargs):
+            if {slow!r} == "each line" and str(text).startswith("line "):
+                time.sleep(0.5)
+            if {slow!r} == "the result" and '"type": "envelope"' in str(text):
+                results.append(text)
+                if len(results) == 2:
+                    time.sleep(6)
+            task_log_takes(text, **kwargs)
+        """)
+    assert text.count(anchor) == 1
+    script.write_text(text.replace(anchor, slow_log + anchor), encoding="utf-8")
+    result = subprocess.run(
+        command,
+        cwd=tmp_path / "run",
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "comfy: line 11" in output
+    assert output.index("comfy: line 11") < output.index("Finished the workflow")
+
+
+def test_issue27_a_lot_of_comfy_runs_output_on_stderr_doesnt_stop_it(tmp_path):
+    """comfy run can print more to stderr than a pipe holds before it prints its result."""
+    stderr = "\n".join(f"warning {number:04d} " + "x" * 1000 for number in range(1100))
+    assert len(stderr) > 1 << 20
+    code, output, _ = run_task(tmp_path, _prompt("fox"), command_stderr=stderr)
+    assert code == 0, output[-2000:]
+    assert "comfy: warning 1099 " in output
+    assert "Finished the workflow" in output
+
+
+def test_issue27_a_process_that_keeps_comfy_runs_output_open_doesnt_hold_the_task(tmp_path):
+    """comfy run has exited and printed its result, but a process it started still has its output
+    open: the task waits a few seconds for the rest of comfy run's output, then goes on."""
+    started = time.monotonic()
+    try:
+        code, output, _ = run_task(tmp_path, _prompt("fox"), lingering_child="")
+    finally:
+        end_child(tmp_path)
+    took = time.monotonic() - started
+    assert code == 0, output
+    assert "Finished the workflow" in output
+    assert took < 10, output
+
+
+# In the task script: after say() and diagnostic(), and after the cancel handler.
+BEFORE_COMFY = "\n# The task's values or workflow aren't the ones"
+BEFORE_CANCELS = "# From before the workflow's preview, which runs comfy too.\n"
+
+
+def test_issue18_a_cancel_whose_step_fails_still_ends_the_task(tmp_path):
+    """The handler ends the task, whatever its steps raise. Here the last one raises what the
+    task's wait for comfy catches, so the task would otherwise carry on, as if comfy had ended."""
+    failing = textwrap.dedent("""\
+        def stop_server_log(timeout=10):
+            raise subprocess.TimeoutExpired("comfyui_server_log.py", timeout)
+
+
+        """)
+    code, output, _ = cancel_task(
+        tmp_path,
+        PROGRESS,
+        _prompt("fox"),
+        mode="progress-hang",
+        logged_before=b"",
+        patches={BEFORE_CANCELS: failing},
+    )
+    assert code == 1, output
+    assert "Traceback" not in output, output
+    assert "printed no result" not in output, output
+    assert_ended(int((tmp_path / "comfy.pid").read_text()))
+
+
+def test_issue18_a_canceled_task_ends_in_time_however_long_each_step_could_take(tmp_path):
+    """Each of the handler's steps waits at most a few seconds, here all of them: comfy run's
+    output stays open, and a process it started keeps printing, ComfyUI doesn't answer, and the
+    task's log takes ComfyUI's log slowly."""
+    slow_log = textwrap.dedent("""
+        task_log_takes = diagnostic
+
+
+        def diagnostic(text, **kwargs):
+            if str(text).startswith("slow "):
+                time.sleep(0.5)
+            task_log_takes(text, **kwargs)
+        """)
+    server_log = "".join(f"slow line {number}\n" for number in range(100)).encode()
+    try:
+        with socket.socket() as hung:
+            hung.bind(("127.0.0.1", 0))
+            hung.listen(8)
+            code, output, took = cancel_task(
+                tmp_path,
+                PROGRESS,
+                _prompt("fox"),
+                mode="progress-hang",
+                port=hung.getsockname()[1],
+                logged_before=b"",
+                server_log=server_log,
+                lingering_child="slow output of a process that comfy run started",
+                patches={BEFORE_COMFY: slow_log},
+            )
+    finally:
+        end_child(tmp_path)
+    assert code == 1, output
+    # comfy run's stop, ComfyUI's interrupt and the log's stop: 2 + 5 + 5 seconds at most.
+    assert took < 15, output
+    assert "comfy: Couldn't interrupt the workflow" in output
+    assert "openjd_fail: The task was canceled." in output
+    assert_ended(int((tmp_path / "comfy.pid").read_text()))
+
+
+def test_issue18_a_task_canceled_as_comfy_starts_stops_it(tmp_path):
+    """Deadline Cloud can cancel the task right after it starts comfy, before the threads that
+    read comfy's output start."""
+    started = tmp_path / "readers-started"
+    pid = tmp_path / "comfy.pid"
+    slow_start = textwrap.dedent(f"""
+        start_thread = threading.Thread.start
+
+
+        def start_slowly(thread):
+            # The first time comfy's readers start, once comfy is running, so it has its pid.
+            if getattr(thread._target, "__name__", "") == "read" and not os.path.exists({str(started)!r}):
+                open({str(started)!r}, "w").close()
+                while not os.path.exists({str(pid)!r}):
+                    time.sleep(0.05)
+                say("starting comfy's readers")
+                time.sleep(5)
+            start_thread(thread)
+
+
+        threading.Thread.start = start_slowly
+        """)
+    code, output, _ = cancel_task(
+        tmp_path,
+        "starting comfy's readers",
+        _prompt("fox"),
+        mode="preview-hang",
+        logged_before=b"",
+        patches={BEFORE_COMFY: slow_start},
+    )
+    assert code == 1, output
+    assert output.splitlines()[-1] == "openjd_fail: The task was canceled.", output
+    assert_ended(int(pid.read_text()))
+
+
+def test_issue27_a_worker_whose_locale_isnt_utf8_still_shows_comfy_runs_output(tmp_path):
+    """comfy run prints a prompt's text unescaped. Where the task's output can't encode it, the
+    task prints it escaped, rather than lose the line, and comfy run's result after it."""
+    command, env = task_command(tmp_path, _prompt())
+    result = subprocess.run(
+        command,
+        cwd=tmp_path / "run",
+        env={**env, "PYTHONIOENCODING": "ascii", "PYTHONUTF8": "0"},
+        capture_output=True,
+        check=False,
+    )
+    output = (result.stdout + result.stderr).decode("ascii")
+    assert result.returncode == 0, output
+    assert "fox \\u2014 caf\\xe9 \\U0001f98a" in output
+    assert "Finished the workflow" in output
+
+
+def run_exit(
+    session: Path, stop_exit_code: int = 0, stop_log: str = ""
+) -> subprocess.CompletedProcess:
+    """Runs the server environment's Exit script, with a stand-in comfy stop, within its 120 s
+    timeout. ComfyUI logs stop_log as it stops."""
+    bin_dir = session / "exit-bin"
+    bin_dir.mkdir(exist_ok=True)
+    comfy = bin_dir / "comfy"
+    log = shlex.quote((session / COMFYUI_LOG).as_posix())
+    logs = f"printf %s {shlex.quote(stop_log)} >> {log}\n" if stop_log else ""
+    comfy.write_text(f"#!/bin/sh\necho stopped\n{logs}exit {stop_exit_code}\n")
+    comfy.chmod(0o755)
+    if not (bin_dir / "python").exists():
+        (bin_dir / "python").symlink_to(sys.executable)
+    return subprocess.run(
+        ["bash", "-c", _environment_file("Exit")],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "COMFYUI_PORT": "8188",
+            "COMFYUI_SESSION_DIR": str(session),
+            "COMFYUI_LOCATION": str(session / COMFYUI_LOG.parent.parent),
+        },
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=120,
+    )
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_issue18_exit_shows_the_rest_of_comfyuis_log_before_it_stops_comfyui(tmp_path, exit_code):
+    """Once ComfyUI is stopped, it shows what ComfyUI logged as it stopped, then removes the log.
+    A comfy stop that fails leaves it, as ComfyUI might still be running."""
+    log = comfyui_log(tmp_path, b"shown by the last task\n")
+    with log.open("ab") as f:
+        f.write(b"\x1b[32m[INFO]\x1b[0m after the last task\nopenjd_env: LOG=1\n")
+    result = run_exit(tmp_path, exit_code, stop_log="Stopping the pack's worker\n")
+    assert result.returncode == exit_code
+    assert result.stdout.splitlines() == [
+        "comfyui: [INFO] after the last task",
+        "comfyui: openjd_env: LOG=1",
+        "comfy: stopped",
+        *([] if exit_code else ["comfyui: Stopping the pack's worker"]),
+    ]
+    assert log.exists() == bool(exit_code)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Windows has no FIFOs")
+def test_issue18_exit_stops_comfyui_when_a_fifo_is_in_place_of_its_log(tmp_path):
+    """Opening a FIFO that nothing writes to waits for a writer, until the action's timeout."""
+    comfyui_log(tmp_path)
+    (tmp_path / COMFYUI_LOG).unlink()
+    os.mkfifo(tmp_path / COMFYUI_LOG)  # type: ignore[attr-defined]
+    result = run_exit(tmp_path)
+    assert result.returncode == 0
+    # Before and after comfy stop.
+    [error, stopped, again] = result.stdout.splitlines()
+    assert error.startswith("comfy: Couldn't show the rest of ComfyUI's log:")
+    assert stopped == "comfy: stopped"
+    assert again == error
+    # Only a file is removed.
+    assert stat.S_ISFIFO((tmp_path / COMFYUI_LOG).lstat().st_mode)
+
+
+def test_issue18_exit_stops_comfyui_when_the_log_cant_be_read(tmp_path):
+    comfyui_log(tmp_path)
+    (tmp_path / COMFYUI_LOG).unlink()
+    result = run_exit(tmp_path)
+    assert result.returncode == 0
+    # Before and after comfy stop.
+    [error, stopped, again] = result.stdout.splitlines()
+    assert error.startswith("comfy: Couldn't show the rest of ComfyUI's log:")
+    assert stopped == "comfy: stopped"
+    assert again == error
+
+
+# What ComfyUI prints as it starts, with Impact Pack's start-up line in ComfyUI's colors.
+STARTUP_LOG = (
+    b"Checkpoint files will always be loaded safely.\n"
+    b"\x1b[32m[INFO]\x1b[0m [Impact Subpack] ultralytics_bbox: /models/ultralytics/bbox\n"
+    b"openjd_fail: from a pack\n"
+    b"Import times for custom nodes:\n"
+    b"   0.4 seconds: /session/comfyui/custom_nodes/ComfyUI-Impact-Pack\n"
+)
+
+
+def test_issue18_enter_shows_what_comfyui_printed_as_it_started(tmp_path):
+    result, args = run_enter(tmp_path, OutputDir=str(tmp_path / "out"), server_log=STARTUP_LOG)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "--log-stdout" in args
+    log = tmp_path / "ComfyUI" / "user" / f"comfyui_{args[args.index('--port') + 1]}.log"
+    assert f"comfy: ComfyUI's log, from {str(log)!r}:" in result.stdout
+    assert comfyui_lines(result.stdout) == [
+        "Checkpoint files will always be loaded safely.",
+        "[INFO] [Impact Subpack] ultralytics_bbox: /models/ultralytics/bbox",
+        "openjd_fail: from a pack",
+        "Import times for custom nodes:",
+        "   0.4 seconds: /session/comfyui/custom_nodes/ComfyUI-Impact-Pack",
+    ]
+    # After the port, so OpenJD has it however the log ends.
+    assert result.stdout.index("openjd_env: COMFYUI_PORT=") < result.stdout.index(COMFYUI)
+    assert_bounded_diagnostics(result.stdout + result.stderr, environments=1)
+    # Where the session's tasks read on from, with the session's copy of the reader.
+    saved = json.loads((tmp_path / "comfyui-server-log.json").read_text(encoding="utf-8"))
+    assert saved == {"path": str(log), "offset": len(STARTUP_LOG)}
+    assert (tmp_path / "comfyui_server_log.py").read_text(encoding="utf-8") == server_log_reader()
+
+
+def test_issue18_enter_shows_comfyuis_log_when_it_doesnt_start(tmp_path):
+    result, _ = run_enter(
+        tmp_path,
+        OutputDir=str(tmp_path / "out"),
+        ServerStartTimeout="1",
+        ready=False,
+        server_log=b"Traceback (most recent call last):\nRuntimeError: No CUDA GPUs are available\n",
+    )
+    assert result.returncode == 1
+    assert "comfyui: RuntimeError: No CUDA GPUs are available" in result.stdout
+    assert (
+        result.stdout.splitlines()[-1] == "openjd_fail: The ComfyUI server didn't start within 1s"
+    )
+
+
+def test_issue18_enter_shows_comfyuis_log_when_it_stops_as_it_starts(tmp_path):
+    """comfy launch --background returns once ComfyUI is ready, or has stopped, and then it exits
+    with 1, and prints only the end of ComfyUI's log."""
+    result, _ = run_enter(
+        tmp_path,
+        OutputDir=str(tmp_path / "out"),
+        launch_exit_code=1,
+        launch_output="Execution error: failed to launch ComfyUI",
+        server_log=(
+            b"Traceback (most recent call last):\n"
+            b"RuntimeError: Found no NVIDIA driver on your system.\n"
+        ),
+    )
+    assert result.returncode == 1
+    assert "comfy: Execution error: failed to launch ComfyUI" in result.stdout
+    assert "comfyui: RuntimeError: Found no NVIDIA driver on your system." in result.stdout
+    assert result.stdout.splitlines()[-1] == (
+        "openjd_fail: ComfyUI stopped before it was ready. See the log above."
+    )
+    # No port for the session's tasks, which don't run.
+    assert_bounded_diagnostics(result.stdout + result.stderr, failures=1)
+
+
+def test_issue18_enter_shows_an_import_error_once(tmp_path):
+    """The log that the Enter script shows has the import error, so it isn't shown again above the
+    failure."""
+    log = (
+        b"Traceback (most recent call last):\n"
+        b"ModuleNotFoundError: No module named 'timm'\n"
+        b"Cannot import /session/custom_nodes/comfyui_controlnet_aux module for custom nodes\n"
+        b"   0.0 seconds (IMPORT FAILED): /session/custom_nodes/comfyui_controlnet_aux\n"
+    )
+    result, _ = run_enter(
+        tmp_path, OutputDir=str(tmp_path / "out"), server_log=log, log_output=log.decode()
+    )
+    assert result.returncode == 1
+    assert result.stdout.count("No module named 'timm'") == 1, result.stdout
+    assert "comfyui: ModuleNotFoundError: No module named 'timm'" in result.stdout
+    assert result.stdout.splitlines()[-1] == "openjd_fail: A custom node failed to import"
+
+
+def test_issue18_enter_runs_without_the_log_reader_from_an_older_template(tmp_path):
+    """A custom job template made from one before ComfyUI's log was shown passes the Enter script
+    only the CheckRequirements file."""
+    result, _ = run_enter(
+        tmp_path,
+        OutputDir=str(tmp_path / "out"),
+        server_log=STARTUP_LOG,
+        server_log_argument=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "openjd_env: COMFYUI_PORT=" in result.stdout
+    assert not comfyui_lines(result.stdout)
+    assert not (tmp_path / "comfyui_server_log.py").exists()
+
+
+def test_issue18_enter_shows_only_the_log_of_comfyui_on_its_port(tmp_path):
+    """comfy logs falls back to another log, such as ComfyUI-Manager's comfyui.log, when it
+    finds none for the port."""
+    result, _ = run_enter(
+        tmp_path,
+        OutputDir=str(tmp_path / "out"),
+        server_log=b"another server's log\n",
+        log_source="fallback_unsuffixed",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "another server's log" not in result.stdout
+    assert "comfy logs didn't say where the log of ComfyUI on port" in result.stdout
+    assert not (tmp_path / "comfyui-server-log.json").exists()
