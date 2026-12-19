@@ -319,6 +319,123 @@ def test_workflow_models():
     ]
 
 
+def test_workflow_models_read_nested_inputs():
+    """rgthree's Power Lora Loader holds each LoRA in a dict, which ComfyUI on Windows names with \\."""
+    workflow = {
+        "25": {
+            "class_type": "Power Lora Loader (rgthree)",
+            "inputs": {
+                "PowerLoraLoaderHeaderWidget": {"type": "PowerLoraLoaderHeaderWidget"},
+                "lora_1": {"on": True, "lora": "krea2\\turbo.safetensors", "strength": 1},
+                "model": ["4", 0],
+            },
+        },
+        "26": {"class_type": "StudioLoraStack", "inputs": {"loras": [["styles\\ink.pt", 0.5]]}},
+    }
+    assert workflow_models(workflow) == ["krea2/turbo.safetensors", "styles/ink.pt"]
+
+
+def test_workflow_models_leave_out_loras_that_are_switched_off():
+    """Power Lora Loader doesn't load a LoRA whose "on" is false, so the job doesn't need it."""
+    workflow = {
+        "19": {
+            "class_type": "Power Lora Loader (rgthree)",
+            "inputs": {
+                "lora_1": {"on": False, "lora": "krea2\\turbo.safetensors", "strength": 0.25},
+                "lora_2": {"on": False, "lora": "krea2\\off.safetensors", "strength": 1},
+            },
+        },
+        "25": {
+            "class_type": "Power Lora Loader (rgthree)",
+            "inputs": {"lora_1": {"on": True, "lora": "krea2\\turbo.safetensors", "strength": 1}},
+        },
+        # A fork that saves its LoRAs the same way.
+        "26": {
+            "class_type": "StudioPowerLoraLoader",
+            "inputs": {"lora_1": {"on": False, "lora": "fork.safetensors", "strength": 1}},
+        },
+    }
+    assert workflow_models(workflow) == ["krea2/turbo.safetensors"]
+
+
+def test_workflow_models_list_other_dicts_that_are_off():
+    """Only a dict saved as Power Lora Loader saves a LoRA is known not to be loaded when off."""
+    workflow = {
+        "1": {
+            "class_type": "StudioLoader",
+            "inputs": {
+                "model_1": {"on": False, "model": "studio\\x.safetensors"},
+                "lora_1": {"on": False, "lora": "studio\\y.safetensors"},
+            },
+        }
+    }
+    assert workflow_models(workflow) == ["studio/x.safetensors", "studio/y.safetensors"]
+
+
+# Prompts that end with a model extension: with escaped parentheses, an embedding, or more than one
+# line, such as a Text Values list.
+PROMPTS = [
+    "masterpiece, \\(best quality\\), embedding:easynegative.safetensors",
+    "a \\(fox\\) by styles\\ink.safetensors",
+    "Embedding:SD1.5\\easynegative.safetensors",
+    "a fox, styles\\ink.safetensors\nSD1.5\\b.safetensors",
+    "SD1.5\\a.safetensors\r\nSD1.5\\b.safetensors",
+]
+
+
+@pytest.mark.parametrize("prompt", PROMPTS)
+def test_workflow_models_leave_out_prompts(prompt):
+    workflow = {
+        "1": {"class_type": "StudioNode", "inputs": {"text": prompt, "nested": {"text": prompt}}}
+    }
+    assert workflow_models(workflow) == []
+
+
+def test_workflow_models_read_subfolders_that_start_with_a_parenthesis():
+    """On Windows, \\( starts a subfolder such as (old), not an escaped parenthesis."""
+    workflow = {
+        "1": {"class_type": "LoraLoader", "inputs": {"lora_name": "old\\(v1)\\a.safetensors"}},
+        "2": {
+            "class_type": "Power Lora Loader (rgthree)",
+            "inputs": {
+                "lora_1": {"on": True, "lora": "styles\\(old)\\x.safetensors", "strength": 1}
+            },
+        },
+    }
+    assert workflow_models(workflow) == ["old/(v1)/a.safetensors", "styles/(old)/x.safetensors"]
+
+
+def test_nodes_and_inputs_that_arent_dicts_name_no_models():
+    workflow: dict[str, Any] = {
+        "1": None,
+        "2": {"class_type": "StudioNode"},
+        "3": {"class_type": "StudioNode", "inputs": None},
+        "4": {"class_type": "StudioNode", "inputs": ["styles\\a.safetensors"]},
+    }
+    original = copy.deepcopy(workflow)
+    assert workflow_models(workflow) == []
+    assert submit.with_forward_slash_model_names(workflow, "win32") == original
+
+
+def test_workflow_models_leave_out_urls_and_links():
+    """A node downloads from a URL, and ComfyUI reads [node_id, output] as a link."""
+    workflow = {
+        "1": {
+            "class_type": "StudioDownloader",
+            "inputs": {
+                "url": "https://example.com/flux/a.safetensors",
+                "mirror": "https://example.com/flux/b.safetensors",
+                "model": {"name": "flux/q4.gguf", "url": "https://example.com/flux/q4.gguf"},
+                "mirrors": ["hf://studio/flux/q4.gguf"],
+            },
+        },
+        # A node whose ID ends with a model extension, and a link to its output.
+        "styles\\x.safetensors": {"class_type": "StudioNode", "inputs": {}},
+        "2": {"class_type": "StudioNode", "inputs": {"model": ["styles\\x.safetensors", 0]}},
+    }
+    assert workflow_models(workflow) == ["flux/q4.gguf"]
+
+
 # Model names as ComfyUI on Windows lists them, with \ between the subfolders.
 WINDOWS_MODEL_NAMES: dict[str, Any] = {
     "4": {
@@ -404,18 +521,14 @@ def test_model_names_are_left_as_they_are_on_linux_and_macos(platform):
         "photos\\fox.png",
         # ComfyUI's escaped parentheses in a prompt.
         "a \\(red\\) fox",
-        # Prompts that end with a model extension: with escaped parentheses, an embedding, or more
-        # than one line, such as a Text Values list.
-        "masterpiece, \\(best quality\\), embedding:easynegative.safetensors",
-        "a \\(fox\\) by styles\\ink.safetensors",
-        "Embedding:SD1.5\\easynegative.safetensors",
-        "a fox, styles\\ink.safetensors\nSD1.5\\b.safetensors",
-        "SD1.5\\a.safetensors\r\nSD1.5\\b.safetensors",
+        *PROMPTS,
         # Absolute paths, which ComfyUI never lists as a model name.
         "C:\\models\\checkpoints\\x.safetensors",
         "d:/models\\x.safetensors",
         "\\\\server\\models\\x.safetensors",
         "\\models\\x.safetensors",
+        # A URL, which a node downloads from.
+        "https://example.com/models\\x.safetensors",
     ],
 )
 def test_other_values_are_left_as_they_are_on_windows(value):
@@ -424,6 +537,74 @@ def test_other_values_are_left_as_they_are_on_windows(value):
     }
     original = copy.deepcopy(workflow)
     assert submit.with_forward_slash_model_names(workflow, "win32") == original
+
+
+def test_windows_names_each_model_as_workflow_models_lists_it():
+    """
+    The job attaches each model by the name workflow_models lists, so the job's workflow has to
+    load it by that name. Links, download URLs and prompts aren't model names, and a link has to
+    keep the ID of the node it leads to.
+    """
+    workflow: dict[str, Any] = {
+        "4": {"class_type": "UNETLoader", "inputs": {"unet_name": "krea2\\raw.safetensors"}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": PROMPTS[1]}},
+        "19": {
+            "class_type": "Power Lora Loader (rgthree)",
+            "inputs": {
+                "lora_1": {"on": False, "lora": "krea2\\off.safetensors", "strength": 0.25},
+                "model": ["4", 0],
+            },
+        },
+        "25": {
+            "class_type": "Power Lora Loader (rgthree)",
+            "inputs": {
+                "lora_1": {"on": True, "lora": "krea2\\turbo.safetensors", "strength": 1},
+                "lora_2": {"on": True, "lora": "styles\\(old)\\x.safetensors", "strength": 1},
+                "model": ["styles\\x.safetensors", 0],
+            },
+        },
+        "styles\\x.safetensors": {"class_type": "StudioNode", "inputs": {}},
+        "27": {
+            "class_type": "StudioDownloader",
+            "inputs": {"model": {"name": "flux\\q4.gguf", "url": "flux\\q4.gguf"}},
+        },
+    }
+    original = copy.deepcopy(workflow)
+    written = submit.with_forward_slash_model_names(workflow, "win32")
+    assert {key: node["inputs"] for key, node in written.items()} == {
+        "4": {"unet_name": "krea2/raw.safetensors"},
+        "6": {"text": PROMPTS[1]},
+        # Not loaded, but still written as the workers list it.
+        "19": {
+            "lora_1": {"on": False, "lora": "krea2/off.safetensors", "strength": 0.25},
+            "model": ["4", 0],
+        },
+        "25": {
+            "lora_1": {"on": True, "lora": "krea2/turbo.safetensors", "strength": 1},
+            "lora_2": {"on": True, "lora": "styles/(old)/x.safetensors", "strength": 1},
+            "model": ["styles\\x.safetensors", 0],
+        },
+        "styles\\x.safetensors": {},
+        "27": {"model": {"name": "flux/q4.gguf", "url": "flux\\q4.gguf"}},
+    }
+    # The names the job's workflow loads, as they're written in it.
+    named: set[str] = set()
+
+    def collect(text: str) -> str:
+        if submit._is_model_name(text):
+            named.add(text)
+        return text
+
+    for node in written.values():
+        submit._map_input_strings(node["inputs"], collect, loaded_only=True)
+    loaded = [
+        "flux/q4.gguf",
+        "krea2/raw.safetensors",
+        "krea2/turbo.safetensors",
+        "styles/(old)/x.safetensors",
+    ]
+    assert sorted(named) == workflow_models(workflow) == loaded
+    assert workflow == original
 
 
 KJ_API = {

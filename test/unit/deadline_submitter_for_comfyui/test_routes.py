@@ -2040,6 +2040,100 @@ def test_bundles_name_windows_models_as_the_workers_list_them(comfy, monkeypatch
     assert values["ComfyModelRoot0"] == str(checkpoint.parents[2])
 
 
+def _local_lora(comfy, name):
+    lora = comfy.tmp_path / "models" / "loras" / name
+    lora.parent.mkdir(parents=True, exist_ok=True)
+    lora.write_bytes(b"lora")
+    return lora
+
+
+# rgthree's Power Lora Loader holds each LoRA in a dict, and loads it only while "on" is true.
+def _power_lora_loader(**loras: dict) -> dict:
+    return {"class_type": "Power Lora Loader (rgthree)", "inputs": {"model": ["4", 0], **loras}}
+
+
+def test_plan_attaches_models_in_nested_inputs_and_warns_about_missing_ones(comfy, monkeypatch):
+    fake_cli(monkeypatch, comfy.tmp_path, "")
+    lora = _local_lora(comfy, "krea2/turbo.safetensors")
+    workflow = {
+        **WORKFLOW,
+        # With /, so that this tests the nesting on every OS, not the \\ of a Windows name.
+        "25": _power_lora_loader(
+            lora_1={"on": True, "lora": "krea2/turbo.safetensors", "strength": 1},
+            lora_2={"on": True, "lora": "gone.safetensors", "strength": 1},
+            # Switched off, so the job doesn't need it.
+            lora_3={"on": False, "lora": "off.safetensors", "strength": 1},
+        ),
+    }
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["localModels"] == [
+        {
+            "id": "loras/krea2/turbo.safetensors",
+            "name": "krea2/turbo.safetensors",
+            "directory": "loras",
+            "path": str(lora),
+        }
+    ]
+    # The LoRA that's switched off isn't loaded, so it doesn't get a warning.
+    assert plan["warnings"] == [
+        (
+            "gone.safetensors, m.safetensors won't be attached. Put it in this machine's ComfyUI "
+            "models folder so that the job attaches it. Otherwise, the job fails unless the "
+            "workers already have it."
+        )
+    ]
+
+
+def test_bundles_attach_nested_models_by_the_name_the_job_loads_on_windows(comfy, monkeypatch):
+    """
+    The job's workflow names the LoRA krea2/turbo.safetensors, and the loras folder it's attached
+    from is the root the worker finds that name in.
+    """
+    monkeypatch.setattr(
+        comfy.routes,
+        "with_forward_slash_model_names",
+        lambda workflow: submit.with_forward_slash_model_names(workflow, "win32"),
+    )
+    lora = _local_lora(comfy, "krea2/turbo.safetensors")
+    _local_lora(comfy, "krea2/off.safetensors")
+    workflow = {
+        **WORKFLOW,
+        "19": _power_lora_loader(
+            lora_1={"on": False, "lora": "krea2\\off.safetensors", "strength": 0.25}
+        ),
+        "25": _power_lora_loader(
+            lora_1={"on": True, "lora": "krea2\\turbo.safetensors", "strength": 1}
+        ),
+    }
+    status, response = run(call(comfy, "/deadline/bundle", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, response
+    bundle = Path(response["job_bundle"])
+    written = json.loads((bundle / "fox_api.json").read_text())
+    assert written["25"]["inputs"]["lora_1"]["lora"] == "krea2/turbo.safetensors"
+    assert written["19"]["inputs"]["lora_1"]["lora"] == "krea2/off.safetensors"
+    # The LoRA that's switched off isn't attached, even though this machine has it.
+    references = yaml.safe_load((bundle / "asset_references.yaml").read_text())
+    assert references["assetReferences"]["inputs"]["filenames"] == [str(lora)]
+    template = yaml.safe_load((bundle / "template.yaml").read_text())
+    [roots] = [
+        environment["variables"]["COMFYUI_MODEL_ROOTS"]
+        for environment in template["jobEnvironments"]
+        if "COMFYUI_MODEL_ROOTS" in (environment.get("variables") or {})
+    ]
+    assert json.loads(roots) == [["loras", "COMFYUI_MODEL_ROOT_0"]]
+    saved = yaml.safe_load((bundle / "parameter_values.yaml").read_text())["parameterValues"]
+    values = {item["name"]: item["value"] for item in saved}
+    assert values["ComfyModelRoot0"] == str(lora.parents[1])
+    # Only WORKFLOW's own checkpoint, which this machine doesn't have.
+    assert [w for w in response["warnings"] if "won't be attached" in w] == [
+        (
+            "m.safetensors won't be attached. Put it in this machine's ComfyUI models folder so "
+            "that the job attaches it. Otherwise, the job fails unless the workers already have it."
+        )
+    ]
+
+
 def test_old_templates_still_stage_models_in_the_bundle(comfy, monkeypatch):
     _use_legacy_model_template(comfy, monkeypatch)
     fake_tools(monkeypatch, comfy.tmp_path)

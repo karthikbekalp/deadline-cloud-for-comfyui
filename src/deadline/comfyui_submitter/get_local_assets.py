@@ -26,6 +26,7 @@ from typing import Any, Self
 from .submit import (
     _ABSOLUTE_PATH,
     MODEL_EXTENSIONS,
+    _map_strings,
     leads_inside,
     list_input_folders,
     real_path,
@@ -796,27 +797,22 @@ def _is_model_filename(value: str) -> bool:
 
 
 def _model_filenames(node: Mapping[str, Any]) -> list[str]:
-    """Model file names written on a node, ignoring download URLs."""
-    found: list[str] = []
-    seen: set[str] = set()
+    """
+    Model file names written anywhere on a UI node, such as in its widgets and properties and in
+    their dicts and lists, with spaces around them stripped. Download URLs are left out, but LoRAs
+    switched off in Power Lora Loader aren't. The names are only looked up for the folders of the
+    ones that workflow_models lists, so the extra ones are harmless.
+    """
+    found: dict[str, None] = {}
 
-    def walk(value: Any, key: str | None = None) -> None:
-        if key == "url":
-            return
-        if isinstance(value, str):
-            filename = value.strip()
-            if filename not in seen and _is_model_filename(filename):
-                seen.add(filename)
-                found.append(filename)
-        elif isinstance(value, Mapping):
-            for child_key, child in value.items():
-                walk(child, child_key if isinstance(child_key, str) else None)
-        elif isinstance(value, list):
-            for child in value:
-                walk(child)
+    def add(value: str) -> str:
+        filename = value.strip()
+        if _is_model_filename(filename):
+            found.setdefault(filename)
+        return value
 
-    walk(node)
-    return found
+    _map_strings(node, add)
+    return list(found)
 
 
 def _node_models(node: Mapping[str, Any]) -> list[dict[str, Any]]:

@@ -655,46 +655,113 @@ def _dump_template(job_template: dict[str, Any]) -> str:
     return yaml.dump(job_template, Dumper=TemplateDumper, sort_keys=False, width=100)
 
 
+# What makes a string a prompt rather than one model's name: more than one line, an embedding,
+# which a prompt names as embedding:name.safetensors, or the \) that escapes a prompt's closing
+# parenthesis. \( alone isn't one: on Windows, it starts a subfolder such as (old).
+_PROMPT = re.compile(r"[\r\n]|embedding:|\\\)", re.IGNORECASE)
+
+
+def _is_model_name(value: str) -> bool:
+    """
+    Whether a string in a workflow names a model file: it ends with a model extension, and isn't a
+    URL, which a node downloads a model from, or a prompt. workflow_models lists these, and
+    with_forward_slash_model_names writes them with /, so the job loads each model by the name
+    it's attached under.
+    """
+    return (
+        value.lower().endswith(MODEL_EXTENSIONS)
+        and "://" not in value
+        and not _PROMPT.search(value)
+    )
+
+
+def _is_link(value: Any) -> bool:
+    """
+    Whether an input's value is a link to another node's output, [node_id, output], as ComfyUI
+    reads it. ComfyUI reads only an input's whole value as a link.
+    """
+    return (
+        isinstance(value, list)
+        and len(value) == 2
+        and isinstance(value[0], str)
+        and isinstance(value[1], (int, float))
+    )
+
+
+def _map_strings(
+    value: Any, change: Callable[[str], str], loaded_only: bool = False, key: Any = None
+) -> Any:
+    """
+    A copy of value, with change(text) in place of each string in it, including the strings in
+    its dicts and lists, such as rgthree Power Lora Loader's
+    {"on": true, "lora": "x.safetensors", "strength": 1}. change is called on each in order, so
+    it can collect them too. What's under a "url" key, where a node downloads a model from, is
+    left as it is, and so, with loaded_only, is a LoRA that's switched off in Power Lora Loader or
+    a fork that saves it the same way: a dict with "lora" and "strength", whose "on" is false.
+    The node doesn't load it.
+    """
+    if key == "url":
+        return value
+    if isinstance(value, str):
+        return change(value)
+    if isinstance(value, Mapping):
+        if loaded_only and value.get("on") is False and "lora" in value and "strength" in value:
+            return value
+        return {name: _map_strings(item, change, loaded_only, name) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_map_strings(item, change, loaded_only) for item in value]
+    return value
+
+
+def _map_input_strings(inputs: Any, change: Callable[[str], str], loaded_only: bool = False) -> Any:
+    """
+    A copy of a node's inputs, with change(text) in place of each string in them, as _map_strings
+    finds them. An input that links to another node's output is left as it is: the node ID in it
+    isn't a model name, even one that ends with a model extension.
+    """
+    if not isinstance(inputs, dict):
+        return inputs
+    return {
+        key: value if _is_link(value) else _map_strings(value, change, loaded_only, key)
+        for key, value in inputs.items()
+    }
+
+
 def workflow_models(api_workflow: dict[str, Any]) -> list[str]:
     """
-    Lists the model files the workflow loads: every string input that names a model file. The
+    Lists the model files the workflow loads, written with /: each string input that names a
+    model file, and each one in an input's dicts and lists, as _map_input_strings finds them.
+    Prompts aren't listed, and neither is a LoRA that's switched off in Power Lora Loader, which
+    isn't loaded. The
     submitter attaches a local copy of each one this machine has in ComfyUI's model folders,
     unless the job template can't attach models or the artist removed it. The job fails unless
     the workers already have the models it doesn't attach.
     """
-    models = {
-        value.replace("\\", "/")
-        for node in api_workflow.values()
-        for value in node.get("inputs", {}).values()
-        if isinstance(value, str) and value.lower().endswith(MODEL_EXTENSIONS)
-    }
+    models: set[str] = set()
+
+    def add(value: str) -> str:
+        if _is_model_name(value):
+            models.add(value.replace("\\", "/"))
+        return value
+
+    for node in api_workflow.values():
+        if isinstance(node, dict):
+            _map_input_strings(node.get("inputs"), add, loaded_only=True)
     return sorted(models)
 
 
-# What makes a string a prompt rather than one model's name: more than one line, an embedding,
-# which a prompt names as embedding:name.safetensors, or the \( and \) that escape a prompt's
-# parentheses.
-_PROMPT = re.compile(r"[\r\n]|embedding:|\\[()]", re.IGNORECASE)
 # tasks.ITEMS_META: the items of a list that the task script splits, from which it makes each
 # task's Create List. tasks.py imports this module, so it's named here.
 _ITEMS_META = "deadline_items"
 
 
-def _with_forward_slashes(value: Any) -> Any:
-    """value with each model name in it written with /, as with_forward_slash_model_names does."""
-    if isinstance(value, str):
-        if (
-            "\\" in value
-            and value.lower().endswith(MODEL_EXTENSIONS)
-            and not _ABSOLUTE_PATH.match(value)
-            and not _PROMPT.search(value)
-        ):
-            return value.replace("\\", "/")
-        return value
-    if isinstance(value, dict):
-        return {key: _with_forward_slashes(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_with_forward_slashes(item) for item in value]
+def _with_forward_slashes(value: str) -> str:
+    """
+    value written with /, when it's a model name, as with_forward_slash_model_names says. An
+    absolute path is left as it is: it's never attached, and no worker lists it either way.
+    """
+    if "\\" in value and _is_model_name(value) and not _ABSOLUTE_PATH.match(value):
+        return value.replace("\\", "/")
     return value
 
 
@@ -704,12 +771,15 @@ def _node_with_forward_slashes(node: Any) -> Any:
         return node
     node = dict(node)
     if isinstance(node.get("inputs"), dict):
-        node["inputs"] = _with_forward_slashes(node["inputs"])
+        node["inputs"] = _map_input_strings(node["inputs"], _with_forward_slashes)
     meta = node.get("_meta")
     # The task script matches the task's value to the other deadline_* lists, so only the items
     # change.
     if isinstance(meta, dict) and isinstance(meta.get(_ITEMS_META), list):
-        node["_meta"] = {**meta, _ITEMS_META: _with_forward_slashes(meta[_ITEMS_META])}
+        node["_meta"] = {
+            **meta,
+            _ITEMS_META: _map_strings(meta[_ITEMS_META], _with_forward_slashes),
+        }
     return node
 
 
@@ -720,10 +790,10 @@ def with_forward_slash_model_names(
     The API workflow to write into the job bundle. ComfyUI on Windows lists a model in a subfolder
     as SD1.5\\3d\\x.safetensors, but the workers, which run Linux, list it as
     SD1.5/3d/x.safetensors and refuse the Windows name. So on Windows, each model name is written
-    with /: every string input, every string in an input's dicts and lists, such as rgthree
-    Power Lora Loader's {"lora": ...}, and every item of a list that runs as tasks, that ends with
-    a model extension, has a \\, isn't an absolute path and isn't a prompt. That includes models
-    this machine doesn't have, which the workers can have on their own storage. On Linux and
+    with /: every string in the inputs that workflow_models reads, and every item of a list that
+    runs as tasks, that names a model, has a \\, isn't an absolute path and isn't a prompt. That
+    includes models this machine doesn't have, which the workers can have on their own storage,
+    and LoRAs switched off in Power Lora Loader. Links and URLs are left as they are. On Linux and
     macOS, \\ can be part of a file name, so the workflow is left as it is. api_workflow itself is
     never changed.
     """
