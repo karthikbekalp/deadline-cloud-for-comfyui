@@ -17,6 +17,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .values import _LINE_BREAK, TEXT_VALUES, text_values
+
 TEMPLATE_ENV_VAR = "COMFYUI_DEADLINE_JOB_TEMPLATE"
 CLI_ENV_VAR = "COMFYUI_DEADLINE_CLI"
 # The Python the submitter panel's bridge runs with. By default, the Deadline Cloud CLI's own.
@@ -750,6 +752,195 @@ def workflow_models(api_workflow: dict[str, Any]) -> list[str]:
     return sorted(models)
 
 
+# How ComfyUI's text encoders read a textual-inversion embedding in a prompt, embedding:name, as
+# SDTokenizer does in comfy/sd1_clip.py. The submitter reads prompts the same way, so that the job
+# attaches the embeddings a local run loads. In order, ComfyUI:
+#   1. reads \( and \) as parentheses that don't weight, which _ESCAPED stands in for;
+#   2. splits the prompt into parts by its weights: (a fox:1.2) is the part "a fox", and (a fox)
+#      is too;
+#   3. starts a word at embedding: at the start of a part or after a space, and nowhere else;
+#   4. takes the name up to the first space, < or [, as in embedding:x<lora:y:1>, and tries it
+#      without the commas around it too.
+_EMBEDDING = "embedding:"
+_EMBEDDING_WORD = re.compile(r"(?<=\s)embedding:")
+_EMBEDDING_NAME_END = re.compile(r"[<\[]")
+# ComfyUI's own stand-ins, two characters each, so a position in the prompt doesn't move.
+_ESCAPED = {"\\)": "\0\1", "\\(": "\0\2"}
+_PARENTHESIS = re.compile(r"[()]")
+# The most parentheses read in one prompt. A prompt nested more deeply than any artist's could
+# otherwise keep the panel's plan busy, as the parts in each pair are read again for each pair.
+_MAX_PROMPT_PARENTHESES = 100_000
+
+
+@dataclass(frozen=True)
+class PromptEmbedding:
+    """An embedding a prompt names."""
+
+    # The names ComfyUI tries, in order: as written, then without the commas around it, as in
+    # "embedding:easynegative, lowres".
+    names: tuple[str, ...]
+    # Where the name is in the prompt.
+    start: int
+    end: int
+
+    @property
+    def name(self) -> str:
+        """The name the panel shows, without the commas around it."""
+        return self.names[-1]
+
+
+def _escaped(text: str) -> str:
+    for escape, stand_in in _ESCAPED.items():
+        text = text.replace(escape, stand_in)
+    return text
+
+
+def _unescaped(text: str) -> str:
+    for escape, stand_in in _ESCAPED.items():
+        text = text.replace(stand_in, escape[1])
+    return text
+
+
+def _bracketed(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """
+    The pieces of text[start:end] as ComfyUI's parse_parentheses cuts them: each pair of
+    parentheses at the outer level, and what's between them. A ) without its ( is part of a
+    piece, and so is everything up to the next ( that brings the count back to 0.
+    """
+    pieces: list[tuple[int, int]] = []
+    piece = start
+    depth = 0
+    for match in _PARENTHESIS.finditer(text, start, end):
+        at = match.start()
+        if text[at] == "(":
+            if depth == 0:
+                if at > piece:
+                    pieces.append((piece, at))
+                piece = at
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                pieces.append((piece, at + 1))
+                piece = at + 1
+    if end > piece:
+        pieces.append((piece, end))
+    return pieces
+
+
+def _is_weight(text: str) -> bool:
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _prompt_parts(text: str) -> list[tuple[int, int]]:
+    """
+    Where the parts of an escaped prompt are, as ComfyUI's token_weights splits it by its
+    weights: the inside of each pair of parentheses, without a :weight at its end, is read again
+    the same way. In the order they're in the prompt.
+    """
+    parts: list[tuple[int, int]] = []
+    pending = [(0, len(text))]
+    budget = _MAX_PROMPT_PARENTHESES
+    while pending:
+        start, end = pending.pop()
+        budget -= text.count("(", start, end) + text.count(")", start, end)
+        if budget < 0:
+            logger.warning("Not reading the rest of a prompt nested this deeply for embeddings")
+            break
+        for first, last in _bracketed(text, start, end):
+            if last - first < 2 or text[first] != "(" or text[last - 1] != ")":
+                parts.append((first, last))
+                continue
+            first, last = first + 1, last - 1
+            colon = text.rfind(":", first, last)
+            if colon > first and _is_weight(text[colon + 1 : last]):
+                last = colon
+            pending.append((first, last))
+    return sorted(parts)
+
+
+def prompt_embeddings(text: str) -> list[PromptEmbedding]:
+    """
+    The embeddings a prompt names, as ComfyUI's text encoders find them: embedding:x,
+    (embedding:x:1.2), embedding:subfolder/x and embedding:x.pt, each at the start of the prompt
+    or of a part of it, or after a space. ComfyUI tells capitals apart in embedding:, so
+    Embedding:x isn't one, and neither is an_embedding:x.
+    """
+    if _EMBEDDING not in text:
+        return []
+    escaped = _escaped(text)
+    found: list[PromptEmbedding] = []
+    for start, end in _prompt_parts(escaped):
+        part = escaped[start:end]
+        words = [match.start() for match in _EMBEDDING_WORD.finditer(part)]
+        if part.startswith(_EMBEDDING):
+            words.insert(0, 0)
+        for word, following in zip(words, [*words[1:], len(part)]):
+            body = part[word + len(_EMBEDDING) : following]
+            tokens = body.split(maxsplit=1)
+            # ComfyUI fails the node on an embedding: with no name.
+            if not tokens:
+                continue
+            name = tokens[0]
+            cut = _EMBEDDING_NAME_END.search(name)
+            if cut:
+                name = name[: cut.start()]
+            if not name:
+                continue
+            stripped = name.strip(",")
+            at = start + word + len(_EMBEDDING) + len(body) - len(body.lstrip())
+            names = (name, stripped) if stripped and stripped != name else (name,)
+            found.append(
+                PromptEmbedding(tuple(_unescaped(each) for each in names), at, at + len(name))
+            )
+    return found
+
+
+def _prompts(node: dict[str, Any]) -> list[str]:
+    """
+    The text in a node's inputs that a text encoder can read as a prompt, as _map_input_strings
+    finds it: every string, since custom nodes pass prompts on, such as Impact Pack's wildcards
+    and Easy-Use's prompt nodes. Each line of a Text Values node is a task's prompt.
+    """
+    inputs = node.get("inputs")
+    texts: list[str] = []
+    if node.get("class_type") == TEXT_VALUES and isinstance(inputs, dict):
+        values = inputs.get("values")
+        if isinstance(values, str):
+            try:
+                texts.extend(text_values(values))
+            except ValueError:
+                texts.append(values)
+            inputs = {key: value for key, value in inputs.items() if key != "values"}
+
+    def add(text: str) -> str:
+        texts.append(text)
+        return text
+
+    _map_input_strings(inputs, add, loaded_only=True)
+    return texts
+
+
+def workflow_embeddings(api_workflow: dict[str, Any]) -> list[tuple[str, ...]]:
+    """
+    The textual-inversion embeddings the workflow's prompts name, as prompt_embeddings finds
+    them, each as the names ComfyUI tries for it. A prompt that's put together while the
+    workflow runs, such as by a wildcard or from text that a link joins, can name others.
+    """
+    found: dict[tuple[str, ...], None] = {}
+    for node in api_workflow.values():
+        if isinstance(node, dict):
+            for text in _prompts(node):
+                found.update(
+                    dict.fromkeys(embedding.names for embedding in prompt_embeddings(text))
+                )
+    return sorted(found)
+
+
 # tasks.ITEMS_META: the items of a list that the task script splits, from which it makes each
 # task's Create List. tasks.py imports this module, so it's named here.
 _ITEMS_META = "deadline_items"
@@ -800,6 +991,85 @@ def with_forward_slash_model_names(
     if platform != "win32":
         return api_workflow
     return {key: _node_with_forward_slashes(node) for key, node in api_workflow.items()}
+
+
+def _prompt_with_embedding_names(text: str, names: Mapping[str, str]) -> str:
+    """
+    A prompt with each embedding name it names that's in names written as names maps it, in
+    place: the characters in between, \\( and \\) in a name too, are left as they are.
+    """
+    changes = []
+    for embedding in prompt_embeddings(text):
+        # The first of its names that ComfyUI here loads a file by, as it tries them.
+        name = next((each for each in embedding.names if each in names), None)
+        if name is not None and names[name] != name and len(names[name]) == len(name):
+            changes.append((embedding, name, names[name]))
+    if not changes:
+        return text
+    escaped = _escaped(text)
+    characters = list(text)
+    for embedding, name, new in changes:
+        first = embedding.names[0]
+        # Without the commas around it, the name starts after the ones before it.
+        at = embedding.start + (0 if name == first else len(first) - len(first.lstrip(",")))
+        for old_character, new_character in zip(name, new):
+            if old_character in "()" and escaped[at] == "\0":
+                # \( or \), two characters in the prompt.
+                at += 2
+                continue
+            if new_character != old_character:
+                characters[at] = new_character
+            at += 1
+    return "".join(characters)
+
+
+# A Text Values node's line breaks, kept when its values are split.
+_LINE_BREAKS = re.compile(f"({_LINE_BREAK.pattern})")
+
+
+def _node_with_embedding_names(node: Any, names: Mapping[str, str]) -> Any:
+    """A copy of the node, with the embedding names in its inputs and task items written anew."""
+    if not isinstance(node, dict):
+        return node
+
+    def change(text: str) -> str:
+        return _prompt_with_embedding_names(text, names)
+
+    node = dict(node)
+    inputs = node.get("inputs")
+    if isinstance(inputs, dict):
+        values = inputs.get("values") if node.get("class_type") == TEXT_VALUES else None
+        node["inputs"] = _map_input_strings(inputs, change, loaded_only=True)
+        if isinstance(values, str):
+            # Each line is its own prompt, as _prompts reads it, and its line breaks stay.
+            node["inputs"]["values"] = "".join(
+                piece if index % 2 else change(piece)
+                for index, piece in enumerate(_LINE_BREAKS.split(values))
+            )
+    meta = node.get("_meta")
+    if isinstance(meta, dict) and isinstance(meta.get(_ITEMS_META), list):
+        node["_meta"] = {**meta, _ITEMS_META: _map_strings(meta[_ITEMS_META], change)}
+    return node
+
+
+def with_embedding_names(api_workflow: dict[str, Any], names: Mapping[str, str]) -> dict[str, Any]:
+    """
+    The API workflow to write into the job bundle, with each embedding name in its prompts
+    written as names maps it: a name a prompt writes for an embedding that this machine has, to
+    the name that the workers, which run Linux, load the same file by. That's with / between
+    folders, where ComfyUI on Windows also reads \\, as in embedding:sub\\x, and on Windows and
+    macOS, which find a file whatever the capitals of its name, as the file spells it, as in
+    embedding:EasyNegative for easynegative.safetensors. ComfyUI doesn't make the name into
+    tokens of the prompt, so the image is the same.
+
+    The prompts are read as workflow_embeddings reads them, each line of a Text Values node on its
+    own, and the task items too. The rest of each prompt is left as it is: text that isn't a
+    prompt can look like one, such as a pattern that finds embedding:\\S+. api_workflow itself is
+    never changed.
+    """
+    if all(new == name for name, new in names.items()):
+        return api_workflow
+    return {key: _node_with_embedding_names(node, names) for key, node in api_workflow.items()}
 
 
 def _workflow_nodes(value: Any):

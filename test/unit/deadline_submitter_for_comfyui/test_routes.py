@@ -6,6 +6,7 @@ stubs, and a fake `deadline` CLI and a fake bridge.py stand in for the Deadline 
 
 import asyncio
 import copy
+import functools
 import importlib
 import json
 import os
@@ -24,6 +25,7 @@ import yaml
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+import deadline.comfyui_submitter.get_local_assets as local_assets
 from deadline.comfyui_submitter import submit
 from deadline.comfyui_submitter.prompt_check import check_prompt
 
@@ -2538,6 +2540,363 @@ def test_bundles_attach_nested_models_by_the_name_the_job_loads_on_windows(comfy
         (
             "m.safetensors won't be attached. Put it in this machine's ComfyUI models folder so "
             "that the job attaches it. Otherwise, the job fails unless the workers already have it."
+        )
+    ]
+
+
+MISSING_CHECKPOINT = (
+    "m.safetensors won't be attached. Put it in this machine's ComfyUI models folder so that the "
+    "job attaches it. Otherwise, the job fails unless the workers already have it."
+)
+# Impact Pack 01's negative prompt, which a local run reads easynegative and badhandv4 from.
+NEGATIVE = "embedding:easynegative, (embedding:badhandv4:1.2), lowres, embedding:missingneg"
+
+
+def _local_embeddings(comfy, *names: str) -> list[Path]:
+    """ComfyUI's embeddings folder, with these files in it."""
+    root = comfy.tmp_path / "models" / "embeddings"
+    comfy.routes.folder_paths.folder_names_and_paths["embeddings"] = (
+        [str(root)],
+        {".safetensors", ".pt", ".bin"},
+    )
+    files = [root / name for name in names]
+    for path in files:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"embedding")
+    return files
+
+
+def _negative_prompt(text: str = NEGATIVE) -> dict[str, Any]:
+    return {
+        **WORKFLOW,
+        "7": {"class_type": "CLIPTextEncode", "inputs": {"text": text, "clip": ["4", 1]}},
+    }
+
+
+def test_plan_attaches_embeddings_named_in_prompts_and_warns_about_missing_ones(comfy):
+    """
+    A local run loads embedding:easynegative and embedding:badhandv4 from the embeddings folder.
+    On a worker without them, ComfyUI leaves them out, and says so only in its server's log.
+    """
+    easynegative, badhand = _local_embeddings(comfy, "easynegative.safetensors", "badhandv4.pt")
+    status, plan = run(
+        call(comfy, "/deadline/plan", {"workflow": _negative_prompt(), "name": "fox"})
+    )
+    assert status == 200, plan
+    assert plan["localModels"] == [
+        {
+            "id": "embeddings/badhandv4.pt",
+            "name": "badhandv4.pt",
+            "directory": "embeddings",
+            "path": str(badhand),
+        },
+        {
+            "id": "embeddings/easynegative.safetensors",
+            "name": "easynegative.safetensors",
+            "directory": "embeddings",
+            "path": str(easynegative),
+        },
+    ]
+    assert plan["warnings"] == [
+        MISSING_CHECKPOINT,
+        (
+            "embedding:missingneg won't be attached. Put it in this machine's ComfyUI embeddings "
+            "folder so that the job attaches it. Otherwise, ComfyUI leaves it out of the prompt "
+            "unless the workers already have it."
+        ),
+    ]
+
+
+def test_plan_doesnt_warn_about_prompts_without_embeddings(comfy):
+    _local_embeddings(comfy, "easynegative.safetensors")
+    workflow = _negative_prompt("a fox, text embedding model, Embedding:easynegative, lowres")
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["localModels"] == []
+    assert plan["warnings"] == [MISSING_CHECKPOINT]
+
+
+def test_bundles_attach_embeddings_through_a_model_root(comfy):
+    """
+    On the worker, ComfyUI's embeddings folder is the attached one, so it loads each embedding by
+    the name in the prompt, which the job's workflow keeps as it is.
+    """
+    easynegative, badhand = _local_embeddings(comfy, "easynegative.safetensors", "styles/bad.pt")
+    workflow = _negative_prompt("embedding:easynegative, embedding:styles/bad, embedding:bad")
+    original = copy.deepcopy(workflow)
+    status, response = run(call(comfy, "/deadline/bundle", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, response
+    bundle = Path(response["job_bundle"])
+    references = yaml.safe_load((bundle / "asset_references.yaml").read_text())
+    assert references["assetReferences"]["inputs"]["filenames"] == sorted(
+        [str(easynegative), str(badhand)]
+    )
+    # One root for both, the one ComfyUI on the worker searches, with the folders inside it.
+    assert _mapped_model_folders(bundle) == {"embeddings": [str(easynegative.parent)]}
+    written = json.loads((bundle / "fox_api.json").read_text())
+    assert written["7"] == original["7"]
+    assert workflow == original
+    assert response["warnings"] == [MISSING_CHECKPOINT]
+
+
+def _embeddings_on(comfy, monkeypatch, platform: str) -> None:
+    """The panel's embedding lookup, as on platform."""
+    monkeypatch.setattr(
+        comfy.routes,
+        "find_workflow_local_embeddings",
+        functools.partial(local_assets.find_workflow_local_embeddings, platform=platform),
+    )
+
+
+def _folder_link(link: Path, target: Path) -> None:
+    """A link to a folder: a directory junction on Windows, which needs no privilege."""
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_bundles_rewrite_only_the_embeddings_this_machine_has(comfy, monkeypatch):
+    """
+    The job's copy names each embedding this machine has as the workers load it, and nothing
+    else: text that isn't a prompt can look like one.
+    """
+    named: list = []
+
+    def written(workflow, names):
+        named.append(names)
+        return submit.with_embedding_names(workflow, names)
+
+    monkeypatch.setattr(comfy.routes, "with_embedding_names", written)
+    _local_embeddings(comfy, "easynegative.safetensors")
+    workflow = _negative_prompt("embedding:easynegative, embedding:gone\\x, a \\(red\\) fox")
+    status, response = run(call(comfy, "/deadline/bundle", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, response
+    assert named == [{"easynegative": "easynegative"}]
+    written_workflow = json.loads((Path(response["job_bundle"]) / "fox_api.json").read_text())
+    assert written_workflow["7"] == workflow["7"]
+
+
+def test_bundles_warn_about_an_embedding_the_artist_removed(comfy):
+    easynegative, _ = _local_embeddings(comfy, "easynegative.safetensors", "badhandv4.pt")
+    body = {
+        "workflow": _negative_prompt(),
+        "name": "fox",
+        "excludedModels": ["embeddings/badhandv4.pt"],
+    }
+    status, response = run(call(comfy, "/deadline/bundle", body))
+    assert status == 200, response
+    bundle = Path(response["job_bundle"])
+    references = yaml.safe_load((bundle / "asset_references.yaml").read_text())
+    assert references["assetReferences"]["inputs"]["filenames"] == [str(easynegative)]
+    assert response["warnings"] == [
+        MISSING_CHECKPOINT,
+        (
+            "embedding:missingneg won't be attached. Put it in this machine's ComfyUI embeddings "
+            "folder so that the job attaches it. Otherwise, ComfyUI leaves it out of the prompt "
+            "unless the workers already have it."
+        ),
+        (
+            "embedding:badhandv4 won't be attached, since you removed it under Attachments. "
+            "ComfyUI on the workers leaves it out of the prompt unless they already have it."
+        ),
+    ]
+
+
+def test_old_templates_stage_embeddings_in_the_bundle(comfy, monkeypatch):
+    """An older template's ModelDirectory lists each folder in it, embeddings too."""
+    _use_legacy_model_template(comfy, monkeypatch)
+    [easynegative] = _local_embeddings(comfy, "easynegative.safetensors")
+    workflow = _negative_prompt("embedding:easynegative")
+    status, response = run(call(comfy, "/deadline/bundle", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, response
+    staged = Path(response["job_bundle"]) / "local_models" / "embeddings" / easynegative.name
+    assert staged.samefile(easynegative)
+    assert response["warnings"] == [MISSING_CHECKPOINT]
+
+
+def test_bundles_warn_about_an_embedding_that_cant_be_staged(comfy, monkeypatch):
+    _use_legacy_model_template(comfy, monkeypatch)
+    _local_embeddings(comfy, "easynegative.safetensors")
+
+    def fail(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(comfy.routes, "stage_local_models", fail)
+    workflow = _negative_prompt("embedding:easynegative")
+    status, response = run(call(comfy, "/deadline/bundle", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, response
+    assert response["warnings"] == [
+        MISSING_CHECKPOINT,
+        (
+            "embedding:easynegative won't be attached, since it couldn't be copied into the job "
+            "bundle. ComfyUI on the workers leaves it out of the prompt unless they already have "
+            "it."
+        ),
+    ]
+
+
+def test_plan_warns_about_embeddings_when_the_template_cant_attach_models(comfy, monkeypatch):
+    template = comfy.tmp_path / "template.yaml"
+    template.write_text(
+        "specificationVersion: jobtemplate-2023-09\nname: x\n"
+        "parameterDefinitions:\n- name: WorkflowFile\n  type: PATH\n"
+        "steps:\n- name: s\n  script:\n    actions:\n      onRun:\n        command: 'true'\n"
+    )
+    monkeypatch.setenv(submit.TEMPLATE_ENV_VAR, str(template))
+    _local_embeddings(comfy, "easynegative.safetensors")
+    workflow = _negative_prompt("embedding:easynegative")
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["localModels"] == []
+    assert plan["warnings"][1:] == [
+        (
+            "embedding:easynegative won't be attached, since the job template has no "
+            "ModelDirectory parameter to attach models through. ComfyUI on the workers leaves it "
+            "out of the prompt unless they already have it."
+        )
+    ]
+
+
+def test_plan_warns_about_an_embedding_named_with_other_capitals_on_linux(comfy, monkeypatch):
+    """Like the workers, ComfyUI on Linux doesn't load embedding:EasyNegative either."""
+    _embeddings_on(comfy, monkeypatch, "linux")
+    _local_embeddings(comfy, "easynegative.safetensors")
+    workflow = _negative_prompt("embedding:EasyNegative, lowres")
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["localModels"] == []
+    assert plan["warnings"] == [
+        MISSING_CHECKPOINT,
+        (
+            "embedding:EasyNegative won't be attached, since its file on this machine, "
+            "easynegative.safetensors, is spelled with other capitals, and ComfyUI on the "
+            "workers, which run Linux, tells capitals apart. Write the name as the file is "
+            "spelled so that the job attaches it. ComfyUI on the workers leaves it out of the "
+            "prompt unless they already have it."
+        ),
+    ]
+
+
+@pytest.mark.parametrize("system", ["win32", "darwin"])
+def test_bundles_name_an_embedding_as_its_file_is_spelled_on_windows_and_macos(
+    comfy, monkeypatch, system
+):
+    """
+    ComfyUI on Windows and macOS loads embedding:EasyNegative from easynegative.safetensors, so
+    the job attaches it, and its copy names it as the workers load it. ComfyUI doesn't make the
+    name into tokens of the prompt, so the image is the same.
+    """
+    _embeddings_on(comfy, monkeypatch, system)
+    [easynegative] = _local_embeddings(comfy, "easynegative.safetensors")
+    workflow = _negative_prompt("(embedding:EasyNegative:1.2), embedding:EASYNEGATIVE, lowres")
+    original = copy.deepcopy(workflow)
+    status, response = run(call(comfy, "/deadline/bundle", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, response
+    bundle = Path(response["job_bundle"])
+    references = yaml.safe_load((bundle / "asset_references.yaml").read_text())
+    assert references["assetReferences"]["inputs"]["filenames"] == [str(easynegative)]
+    written = json.loads((bundle / "fox_api.json").read_text())
+    assert written["7"]["inputs"]["text"] == (
+        "(embedding:easynegative:1.2), embedding:easynegative, lowres"
+    )
+    assert workflow == original
+    assert response["warnings"] == [MISSING_CHECKPOINT]
+
+
+def test_plan_warns_about_an_embedding_that_a_link_leads_out_to(comfy):
+    """A link in the embeddings folder can lead anywhere, so only model files come through it."""
+    _local_embeddings(comfy, "easynegative.safetensors")
+    home = comfy.tmp_path / "home"
+    (home / ".aws").mkdir(parents=True)
+    (home / ".aws" / "credentials").write_text("[default]")
+    _folder_link(comfy.tmp_path / "models" / "embeddings" / "linked", home)
+    workflow = _negative_prompt("embedding:credentials, lowres")
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["localModels"] == []
+    assert plan["warnings"] == [
+        MISSING_CHECKPOINT,
+        (
+            "embedding:credentials won't be attached, since a link in the embeddings folder "
+            "leads to its file on this machine, linked/.aws/credentials, and only a file whose "
+            "name ends in a model extension, such as .safetensors or .pt, is attached through a "
+            "link. ComfyUI on the workers leaves it out of the prompt unless they already have "
+            "it."
+        ),
+    ]
+
+
+def test_plan_doesnt_say_to_add_an_embedding_it_didnt_search_for(comfy, monkeypatch):
+    """Past the folders it searches, a missing name can be in the ones it didn't."""
+    monkeypatch.setattr(local_assets, "MAX_EMBEDDING_FOLDERS", 2)
+    monkeypatch.setattr(comfy.routes, "MAX_EMBEDDING_FOLDERS", 2)
+    _local_embeddings(comfy, "a/easynegative.safetensors", "b/later.pt")
+    workflow = _negative_prompt("embedding:easynegative, embedding:later, embedding:missingneg")
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert [model["id"] for model in plan["localModels"]] == [
+        "embeddings/a/easynegative.safetensors"
+    ]
+    assert plan["warnings"] == [
+        MISSING_CHECKPOINT,
+        (
+            "embedding:later, embedding:missingneg won't be attached, since it isn't in the "
+            "first 2 folders of ComfyUI's embeddings folders, and the submitter doesn't search "
+            "more. ComfyUI on the workers leaves it out of the prompt unless they already have "
+            "it."
+        ),
+    ]
+
+
+def test_plan_warns_about_every_embedding_when_it_cant_look_them_up(comfy, monkeypatch):
+    lookup = comfy.routes.find_workflow_local_embeddings
+
+    def fail(workflow, folders):
+        if folders:
+            raise OSError("the disk went away")
+        return lookup(workflow, folders)
+
+    monkeypatch.setattr(comfy.routes, "find_workflow_local_embeddings", fail)
+    _local_embeddings(comfy, "easynegative.safetensors")
+    workflow = _negative_prompt("embedding:easynegative, embedding:badhandv4")
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["localModels"] == []
+    assert plan["warnings"] == [
+        MISSING_CHECKPOINT,
+        (
+            "embedding:badhandv4, embedding:easynegative won't be attached. Put it in this "
+            "machine's ComfyUI embeddings folder so that the job attaches it. Otherwise, ComfyUI "
+            "leaves it out of the prompt unless the workers already have it."
+        ),
+    ]
+
+
+def test_bundles_keep_the_other_copy_of_an_embedding_the_artist_removed_one_of(comfy):
+    """ComfyUI loads either copy of an embedding in two folders, so the other is enough."""
+    _, styles = _local_embeddings(comfy, "badhandv4.pt", "styles/badhandv4.pt")
+    body: dict[str, Any] = {
+        "workflow": _negative_prompt("embedding:badhandv4"),
+        "name": "fox",
+        "excludedModels": ["embeddings/badhandv4.pt"],
+    }
+    status, response = run(call(comfy, "/deadline/bundle", body))
+    assert status == 200, response
+    bundle = Path(response["job_bundle"])
+    references = yaml.safe_load((bundle / "asset_references.yaml").read_text())
+    assert references["assetReferences"]["inputs"]["filenames"] == [str(styles)]
+    assert response["warnings"] == [MISSING_CHECKPOINT]
+    # With both removed, it isn't attached.
+    body["excludedModels"].append("embeddings/styles/badhandv4.pt")
+    status, response = run(call(comfy, "/deadline/bundle", body))
+    assert status == 200, response
+    assert response["warnings"][1:] == [
+        (
+            "embedding:badhandv4 won't be attached, since you removed it under Attachments. "
+            "ComfyUI on the workers leaves it out of the prompt unless they already have it."
         )
     ]
 

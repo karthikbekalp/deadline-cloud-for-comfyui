@@ -14,6 +14,7 @@ about what it can't attach, see
 - [Input files](#input-files)
 - [Outputs](#outputs)
 - [Models](#models)
+  - [Embeddings](#embeddings)
 - [Custom nodes](#custom-nodes)
   - [What's left out of a pack](#whats-left-out-of-a-pack)
   - [requirements.txt](#requirementstxt)
@@ -25,7 +26,8 @@ The submitter reads only the inputs that ComfyUI's node definitions mark as file
 **Load Image**'s image, **Load Video**'s file and **Load Audio**'s audio, and the folder that a
 folder loader reads, such as **Load Image (from Folder)**. It attaches the files they name in
 ComfyUI's input directory, or, with `[output]` or `[temp]`, in its output or temp directory. Text
-in other inputs, such as a prompt, never attaches a file.
+in other inputs, such as a prompt, never attaches an input file. A prompt can name an
+[embedding](#embeddings), which is attached as a model.
 
 - A folder loader's folder is attached as the files in it. A folder with more than 10,000 files
   isn't attached, and neither is any folder once the workflow's folders hold more than 50,000
@@ -87,6 +89,52 @@ a model name either, even when it ends with one.
 A model that isn't in ComfyUI's model folders on this machine isn't attached, and the job fails
 unless the workers already have it. Workers can have models on shared storage through a
 [custom job template](configuration.md#custom-job-templates) that sets `ExtraModelPathsConfig`.
+
+### Embeddings
+
+A prompt can name a textual-inversion embedding, such as `embedding:easynegative` or
+`(embedding:badhandv4:1.2)`. The submitter reads the workflow's text the way ComfyUI's text
+encoders read a prompt, and attaches each embedding it names from ComfyUI's `embeddings` folders,
+as it does a model. On the worker, ComfyUI finds it in the attached `embeddings` folder by the
+same name.
+
+- ComfyUI looks for the name as it's written, then with `.safetensors`, `.pt` and `.bin`, in each
+  `embeddings` folder and in every folder inside one. So `embedding:easynegative` attaches
+  `embeddings/easynegative.safetensors`, or `embeddings/styles/easynegative.safetensors`, and
+  `embedding:styles/ink` attaches `embeddings/styles/ink.pt`. A name that's in two of those
+  folders is attached from both, since ComfyUI can load either one. The submitter searches at
+  most 10,000 folders, and says so when an embedding it didn't find could be in the rest.
+- A name that leads out of the folder it's looked for in, such as `../x`, or that's a path of its
+  own, such as `C:\x` or `/x`, names no file. A link in an `embeddings` folder can lead anywhere,
+  though, so a file that a link leads to outside the folders is attached only when its name ends
+  in a model extension, such as `.safetensors` or `.pt`. Otherwise, the panel warns.
+- A name ends at a space, `<` or `[`, or at the parenthesis or `:weight` around it.
+  `embedding:` starts a name only at the start of the prompt, after a space, or right inside or
+  after a pair of parentheses, as in `(embedding:x:1.2)` or `(lowres:1.2)embedding:x`, and only
+  in lowercase: `Embedding:x` and `my_embedding:x` don't name one, and neither does other text
+  about embeddings. A name with commas around it, as in `embedding:easynegative,`, is looked for
+  as it's written first, then without the commas at either end.
+- Every text input is read, not only a text encoder's, since custom nodes pass prompts on, such as
+  Impact Pack's wildcard encoder and Easy-Use's prompt nodes. Each line of a
+  [Text Values](tasks.md#text-values) node is read as its own prompt. A prompt that's put
+  together while the workflow runs, such as by a wildcard, can name embeddings that the submitter
+  doesn't see.
+- The job's copy of the workflow names each embedding that this machine has as the workers,
+  which run Linux, load it. On Windows, the `\` in a name is written with `/`, as in
+  `embedding:styles/ink`, since the workers would look for a file named `styles\ink`. The rest
+  of the prompt isn't changed, and neither is your saved workflow.
+- ComfyUI on Windows and macOS finds a file whatever the capitals of its name, and the workers
+  don't. So when a prompt says `embedding:EasyNegative` and the file is
+  `easynegative.safetensors`, the job attaches the file, and its copy of the workflow says
+  `embedding:easynegative`. ComfyUI doesn't make the name part of the prompt's text, so the image
+  is the same. When the files have more than one spelling, such as `EasyNegative.pt` and
+  `styles/EASYNEGATIVE.pt`, or on Linux, where a local run doesn't load it either, the panel warns
+  instead. Write the name as the file is spelled.
+
+An embedding that isn't attached gets a warning in the panel. On the worker, ComfyUI leaves an
+embedding it doesn't find out of the prompt and renders anyway, and says so only in its server's
+log. When this machine has the embedding, the job then renders a different image from a local
+run.
 
 ## Custom nodes
 

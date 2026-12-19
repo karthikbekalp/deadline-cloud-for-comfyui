@@ -12,9 +12,11 @@ from deadline.comfyui_submitter.get_local_assets import (
     CORE_FILE_INPUTS,
     FileInputs,
     LocalAssets,
+    LocalEmbedding,
     NodePackSize,
     _search_local_models,
     find_local_model,
+    find_workflow_local_embeddings,
     find_workflow_local_models,
     get_local_assets,
     node_file_inputs,
@@ -1123,6 +1125,329 @@ def test_find_workflow_local_models_reads_the_folder_declared_for_a_nested_name(
         {"loras/krea2/turbo.safetensors": lora},
         {"loras/krea2/turbo.safetensors": "loras"},
     )
+
+
+def _embedding_folders(*roots: Path) -> dict:
+    # Its extensions are ComfyUI's model extensions, which load_embed doesn't use.
+    return {"embeddings": ([str(root) for root in roots], {".safetensors", ".pt", ".bin"})}
+
+
+def _prompt(text: str) -> dict:
+    return {"6": node("CLIPTextEncode", text=text, clip=["4", 1])}
+
+
+def _folder_link(link: Path, target: Path) -> None:
+    """A link to a folder: a directory junction on Windows, which needs no privilege."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def _found(path: Path, name: str, written: str | None = None) -> LocalEmbedding:
+    """An embedding found at path, by name, in an embeddings folder at path's parents."""
+    root = next(parent for parent in path.parents if parent.name == "embeddings")
+    key = "embeddings/" + path.relative_to(root).as_posix()
+    return LocalEmbedding({key: path}, {name: name if written is None else written})
+
+
+def test_find_workflow_local_embeddings_finds_files_as_comfyui_loads_them(tmp_path):
+    """
+    ComfyUI's load_embed tries the name as it is, then with .safetensors, .pt and .bin, in each
+    embeddings folder and every folder inside one. A name with commas around it is tried as it
+    is, then without them.
+    """
+    root = tmp_path / "models" / "embeddings"
+    other = tmp_path / "studio" / "embeddings"
+    files = {
+        name: touch(root / name)
+        for name in (
+            "easynegative.safetensors",
+            "badhandv4.pt",
+            "noext",
+            "noext.safetensors",
+            "both.safetensors",
+            "both.pt",
+            "ptbin.pt",
+            "ptbin.bin",
+            "comma,.pt",
+            "comma.pt",
+            "sub/ink.bin",
+        )
+    }
+    only = touch(other / "only.pt")
+    prompt = (
+        "embedding:easynegative, (embedding:badhandv4:1.2), embedding:noext, embedding:both, "
+        "embedding:ptbin, embedding:comma, embedding:sub/ink, embedding:only, "
+        "embedding:missingneg, lowres"
+    )
+    found = find_workflow_local_embeddings(_prompt(prompt), _embedding_folders(root, other))
+    assert found == {
+        "badhandv4": _found(files["badhandv4.pt"], "badhandv4"),
+        "both": _found(files["both.safetensors"], "both"),
+        # As it is, with its comma, first.
+        "comma": _found(files["comma,.pt"], "comma,"),
+        "easynegative": _found(files["easynegative.safetensors"], "easynegative"),
+        "missingneg": LocalEmbedding(),
+        # The name as it is comes first.
+        "noext": _found(files["noext"], "noext"),
+        "only": _found(only, "only"),
+        "ptbin": _found(files["ptbin.pt"], "ptbin"),
+        "sub/ink": _found(files["sub/ink.bin"], "sub/ink"),
+    }
+
+
+def test_find_workflow_local_embeddings_never_look_outside_the_folder(tmp_path):
+    """A name that climbs out of the folder, or is a path of its own, names no file in it."""
+    root = tmp_path / "models" / "embeddings"
+    touch(root / "ink.pt")
+    secret = touch(tmp_path / "models" / "secret.pt")
+    if " " in str(secret):
+        pytest.skip("A name in a prompt ends at a space.")
+    names = [
+        "../secret",
+        "sub/../../secret",
+        str(secret.with_suffix("")),
+        secret.with_suffix("").as_posix(),
+        "\\\\localhost\\share\\secret",
+    ]
+    if sys.platform == "win32":
+        # ComfyUI here reads D:ink as ink in each folder on D:, and the workers as a file's name.
+        names += ["\\\\?\\" + str(secret.with_suffix("")), root.drive + "ink"]
+    prompt = ", ".join(f"embedding:{name}" for name in names)
+    found = find_workflow_local_embeddings(_prompt(prompt), _embedding_folders(root))
+    assert found == {name: LocalEmbedding() for name in names}
+
+
+def test_find_workflow_local_embeddings_find_a_name_in_the_folders_inside(tmp_path):
+    """
+    ComfyUI searches every folder inside the embeddings folder, in no fixed order, so a name in
+    two of them is attached from each. Its model ID is its name inside the embeddings folder.
+    """
+    root = tmp_path / "embeddings"
+    top = touch(root / "ink.pt")
+    inside = touch(root / "styles" / "v2" / "ink.safetensors")
+    found = find_workflow_local_embeddings(_prompt("(embedding:ink:0.9)"), _embedding_folders(root))
+    assert found == {
+        "ink": LocalEmbedding(
+            {"embeddings/ink.pt": top, "embeddings/styles/v2/ink.safetensors": inside},
+            {"ink": "ink"},
+        )
+    }
+
+
+def test_find_workflow_local_embeddings_read_subfolders_as_this_machine_does(tmp_path):
+    """On Windows, embedding:sub\\ink names sub/ink, as it does for a local run."""
+    root = tmp_path / "embeddings"
+    ink = touch(root / "sub" / "ink.pt")
+    found = find_workflow_local_embeddings(_prompt("embedding:sub\\ink"), _embedding_folders(root))
+    if os.name == "nt":
+        # The job's copy writes it with /, as the workers read it.
+        assert found == {"sub\\ink": _found(ink, "sub\\ink", "sub/ink")}
+    else:
+        # A file name can have \ in it.
+        assert found == {"sub\\ink": LocalEmbedding()}
+
+
+def test_find_workflow_local_embeddings_tell_capitals_apart_on_linux(tmp_path):
+    """Like the workers, ComfyUI on Linux doesn't load embedding:easycase from EasyCase.pt."""
+    root = tmp_path / "embeddings"
+    touch(root / "EasyCase.pt")
+    touch(root / "styles" / "EASYCASE.safetensors")
+    found = find_workflow_local_embeddings(
+        _prompt("embedding:easycase"), _embedding_folders(root), "linux"
+    )
+    assert found == {
+        "easycase": LocalEmbedding(capitals=("EasyCase.pt", "styles/EASYCASE.safetensors"))
+    }
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_find_workflow_local_embeddings_respell_a_name_on_windows_and_macos(tmp_path, platform):
+    """
+    ComfyUI on Windows and macOS loads embedding:EasyNegative from easynegative.safetensors, and
+    the workers, which run Linux, don't. So when the files it finds are spelled one way, they're
+    attached, and the job's copy names them as they're spelled. Otherwise, the workers can't load
+    them all.
+    """
+    root = tmp_path / "embeddings"
+    other = tmp_path / "studio" / "embeddings"
+    easynegative = touch(root / "easynegative.safetensors")
+    ink = touch(root / "Styles" / "Ink.pt")
+    again = touch(other / "Styles" / "Ink.safetensors")
+    exactly = touch(root / "exactly.pt")
+    touch(root / "sub" / "EXACTLY.pt")
+    touch(root / "Two.pt")
+    touch(root / "sub" / "TWO.pt")
+    touch(root / "Upper.PT")
+    prompt = (
+        "embedding:EasyNegative, (embedding:styles/ink:1.1), embedding:exactly, embedding:two, "
+        "embedding:upper"
+    )
+    found = find_workflow_local_embeddings(
+        _prompt(prompt), _embedding_folders(root, other), platform
+    )
+    assert found == {
+        "EasyNegative": _found(easynegative, "EasyNegative", "easynegative"),
+        "exactly": _found(exactly, "exactly"),
+        "styles/ink": LocalEmbedding(
+            {"embeddings/Styles/Ink.pt": ink, "embeddings/Styles/Ink.safetensors": again},
+            {"styles/ink": "Styles/Ink"},
+        ),
+        # Spelled two ways.
+        "two": LocalEmbedding(capitals=("Two.pt", "sub/TWO.pt")),
+        # The workers add .pt, not .PT.
+        "upper": LocalEmbedding(capitals=("Upper.PT",)),
+    }
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32", "darwin"])
+def test_find_workflow_local_embeddings_attach_through_a_link_only_model_files(tmp_path, platform):
+    """
+    A link in the embeddings folder can lead anywhere, and the name as it is is tried first, so
+    embedding:credentials could attach ~/.aws/credentials. A file that a link leads to outside
+    the folder is attached only when its name ends in one of the folder type's extensions, and
+    ComfyUI doesn't look further in that folder. That's so whatever the name's capitals.
+    """
+    root = tmp_path / "embeddings"
+    home = tmp_path / "home"
+    touch(home / ".aws" / "credentials")
+    touch(home / ".aws" / "credentials.pt")
+    touch(home / "shared.safetensors")
+    noext = touch(root / "noext")
+    _folder_link(root / "linked", home)
+    prompt = (
+        "embedding:credentials, embedding:linked/.aws/credentials, embedding:CREDENTIALS, "
+        "embedding:Linked/.aws/credentials, embedding:shared, embedding:noext"
+    )
+    found = find_workflow_local_embeddings(_prompt(prompt), _embedding_folders(root), platform)
+    refused = LocalEmbedding(refused=("linked/.aws/credentials",))
+    # ComfyUI on Windows and macOS loads credentials for these, and on Linux loads nothing, so
+    # there's no file spelled with other capitals that the job could attach either.
+    respelled = refused if platform in ("win32", "darwin") else LocalEmbedding()
+    assert found == {
+        "credentials": refused,
+        "linked/.aws/credentials": refused,
+        "CREDENTIALS": respelled,
+        "Linked/.aws/credentials": respelled,
+        "noext": _found(noext, "noext"),
+        "shared": LocalEmbedding(
+            {"embeddings/linked/shared.safetensors": root / "linked" / "shared.safetensors"},
+            {"shared": "shared"},
+        ),
+    }
+
+
+def test_find_workflow_local_embeddings_climb_out_of_each_folder_as_comfyui_does(tmp_path):
+    """
+    load_embed joins a name onto each folder, and loads a file only from inside that folder. So
+    embedding:../embeddings/ink names ink in a folder named embeddings, and not in the others
+    inside it, and embedding:../k/ink names ink in a folder named k.
+    """
+    root = tmp_path / "embeddings"
+    ink = touch(root / "ink.pt")
+    again = touch(root / "x" / "embeddings" / "ink.safetensors")
+    touch(root / "plain" / "ink.pt")
+    linked = touch(tmp_path / "home" / "sub" / "ink.pt")
+    _folder_link(root / "k", linked.parent)
+    prompt = "embedding:../embeddings/ink, (embedding:../k/ink:1.1)"
+    found = find_workflow_local_embeddings(_prompt(prompt), _embedding_folders(root))
+    assert found == {
+        "../embeddings/ink": LocalEmbedding(
+            {"embeddings/ink.pt": ink, "embeddings/x/embeddings/ink.safetensors": again},
+            {"../embeddings/ink": "../embeddings/ink"},
+        ),
+        "../k/ink": LocalEmbedding(
+            {"embeddings/k/ink.pt": root / "k" / "ink.pt"}, {"../k/ink": "../k/ink"}
+        ),
+    }
+
+
+def test_find_workflow_local_embeddings_search_at_most_so_many_folders(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setattr("deadline.comfyui_submitter.get_local_assets.MAX_EMBEDDING_FOLDERS", 2)
+    root = tmp_path / "embeddings"
+    first = touch(root / "a" / "first.pt")
+    touch(root / "b" / "last.pt")
+    other = tmp_path / "studio" / "embeddings"
+    touch(other / "other.pt")
+    found = find_workflow_local_embeddings(
+        _prompt("embedding:first, embedding:last, embedding:other"),
+        _embedding_folders(root, other),
+    )
+    # The embeddings folder, then a.
+    assert found == {
+        "first": _found(first, "first"),
+        "last": LocalEmbedding(unsearched=True),
+        "other": LocalEmbedding(unsearched=True),
+    }
+    assert caplog.text.count("Not searching for embeddings in more than 2 folders") == 1
+
+
+def test_find_workflow_local_embeddings_look_up_names_in_the_folders_that_have_them(
+    tmp_path, monkeypatch
+):
+    """Each folder is listed once, and a name is looked for only where it is."""
+    root = tmp_path / "embeddings"
+    ink = touch(root / "a" / "ink.pt")
+    for name in "bcdefgh":
+        touch(root / name / "other.pt")
+    looked: list = []
+    search = sys.modules["deadline.comfyui_submitter.get_local_assets"]._EmbeddingSearch
+    original = search._file
+
+    def file(self, folder, *args, **kwargs):
+        looked.append(folder)
+        return original(self, folder, *args, **kwargs)
+
+    monkeypatch.setattr(search, "_file", file)
+    found = find_workflow_local_embeddings(
+        _prompt("embedding:ink, embedding:gone"), _embedding_folders(root)
+    )
+    assert found == {"gone": LocalEmbedding(), "ink": _found(ink, "ink")}
+    assert set(looked) == {root / "a"}
+
+
+def test_find_workflow_local_embeddings_follow_links_once(tmp_path):
+    root = tmp_path / "embeddings"
+    ink = touch(root / "sub" / "ink.pt")
+    _folder_link(root / "sub" / "back", root)
+    found = find_workflow_local_embeddings(_prompt("embedding:ink"), _embedding_folders(root))
+    assert found == {"ink": _found(ink, "ink")}
+
+
+@pytest.mark.parametrize(
+    "folders",
+    [
+        {},
+        {"embeddings": None},
+        {"embeddings": ("models/embeddings", set())},
+        {"embeddings": ([""],)},
+        {"embeddings": (5, None)},
+    ],
+    ids=["none", "not a pair", "a single path", "an empty path", "not paths"],
+)
+def test_find_workflow_local_embeddings_without_embeddings_folders(folders, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    touch(tmp_path / "ink.pt")
+    found = find_workflow_local_embeddings(_prompt("embedding:ink"), folders)
+    assert found == {"ink": LocalEmbedding()}
+
+
+def test_find_workflow_local_embeddings_read_no_folder_for_a_workflow_without_any(
+    tmp_path, monkeypatch
+):
+    def scandir(*_args, **_kwargs):
+        raise AssertionError("searched")
+
+    monkeypatch.setattr("deadline.comfyui_submitter.get_local_assets.os.scandir", scandir)
+    folders = _embedding_folders(tmp_path)
+    assert find_workflow_local_embeddings(_prompt("a fox, embeddings"), folders) == {}
+    assert find_workflow_local_embeddings(None, folders) == {}
 
 
 def test_stage_local_models_warns_when_it_copies_a_model(comfy, tmp_path, monkeypatch, caplog):

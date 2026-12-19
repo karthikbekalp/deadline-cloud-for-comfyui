@@ -607,6 +607,177 @@ def test_windows_names_each_model_as_workflow_models_lists_it():
     assert workflow == original
 
 
+# Prompts, and the names ComfyUI's text encoders try for each embedding they name, in order
+# (comfy/sd1_clip.py: SDTokenizer.tokenize_with_weights and _try_get_embedding).
+EMBEDDING_PROMPTS = {
+    "two, with commas": (
+        "embedding:easynegative, embedding:badhandv4, lowres",
+        [("easynegative,", "easynegative"), ("badhandv4,", "badhandv4")],
+    ),
+    "weight": ("(embedding:badhandv4:1.2), lowres", [("badhandv4",)]),
+    "parentheses": ("(embedding:x)", [("x",)]),
+    "nested weights": ("((embedding:x:0.8))", [("x",)]),
+    "inside a weighted part": ("(a fox, embedding:x:1.1)", [("x",)]),
+    "not a weight": ("(embedding:x:high)", [("x:high",)]),
+    "subfolder and extension": ("embedding:sub/x.pt, a fox", [("sub/x.pt,", "sub/x.pt")]),
+    "extension": ("embedding:x.safetensors", [("x.safetensors",)]),
+    "after a line break": ("a fox\nembedding:x", [("x",)]),
+    "before a lora": ("embedding:x<lora:y:1>", [("x",)]),
+    "before a bracket": ("embedding:x[a:b:5]", [("x",)]),
+    "after a space": ("embedding: x", [("x",)]),
+    "escaped parentheses": ("embedding:x\\(1\\)", [("x(1)",)]),
+    "an unmatched parenthesis": ("embedding:x)", [("x)",)]),
+    "capitals and other words": ("Embedding:x, an_embedding:x, a fox,embedding:x", []),
+    "the word": ("text embedding model, embeddings", []),
+    "after an escaped parenthesis": ("\\(embedding:x\\)", []),
+    # ComfyUI's ) without its ( takes in the next pair.
+    "after an unmatched parenthesis": ("a) (embedding:x)", []),
+    # ComfyUI fails the node.
+    "no name": ("a fox, embedding:", []),
+    "no embeddings": ("a fox, lowres, (worst quality:1.4)", []),
+}
+
+
+@pytest.mark.parametrize("prompt, names", EMBEDDING_PROMPTS.values(), ids=list(EMBEDDING_PROMPTS))
+def test_prompts_name_embeddings_as_comfyui_reads_them(prompt, names):
+    found = submit.prompt_embeddings(prompt)
+    assert [embedding.names for embedding in found] == names
+    # Where each name is, as it's written: \( and \) are parentheses in a name.
+    escaped = submit._escaped(prompt)
+    assert [submit._unescaped(escaped[e.start : e.end]) for e in found] == [n[0] for n in names]
+
+
+def test_workflow_embeddings_read_every_prompt():
+    """
+    Packs pass prompts on, such as Impact Pack's wildcard encoder and Easy-Use's prompt nodes, so
+    every string in the inputs is read, in their dicts and lists too.
+    """
+    workflow: dict[str, Any] = {
+        "6": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"text": "embedding:easynegative, embedding:badhandv4, lowres"},
+        },
+        "7": {"class_type": "easy negative", "inputs": {"negative": "embedding:badhandv4, "}},
+        "8": {
+            "class_type": "ImpactWildcardEncode",
+            "inputs": {
+                "wildcard_text": "__style__, (embedding:sub/ink:0.8)",
+                "populated_text": "watercolor, (embedding:sub/ink:0.8)",
+            },
+        },
+        "9": {"class_type": "StudioPrompts", "inputs": {"prompts": [{"text": "embedding:a.pt"}]}},
+        # A link, and a download URL, aren't prompts.
+        "10": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"text": ["embedding:x", 0], "url": "https://x/ embedding:y"},
+        },
+        "11": {"class_type": "CLIPTextEncode", "inputs": {"text": "a fox, no embeddings"}},
+    }
+    original = copy.deepcopy(workflow)
+    assert submit.workflow_embeddings(workflow) == [
+        ("a.pt",),
+        ("badhandv4,", "badhandv4"),
+        ("easynegative,", "easynegative"),
+        ("sub/ink",),
+    ]
+    assert workflow == original
+
+
+def test_each_line_of_text_values_is_its_own_prompt():
+    """Each line is a task's prompt, so a pair of parentheses doesn't span two lines."""
+    workflow: dict[str, Any] = {
+        "1": {
+            "class_type": "DeadlineTextValues",
+            "inputs": {"values": "a fox (embedding:x\nembedding:y:1.2)\n\nembedding:z, owl"},
+        },
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "(embedding:x\nembedding:y:1.2)"}},
+    }
+    assert submit.workflow_embeddings({"1": workflow["1"]}) == [("y:1.2)",), ("z,", "z")]
+    # In one prompt, they're one weighted part.
+    assert submit.workflow_embeddings({"2": workflow["2"]}) == [("x",), ("y",)]
+
+
+def test_the_jobs_copy_writes_embedding_names_as_the_workers_load_them():
+    """
+    ComfyUI on Windows loads embedding:sub\\x from the subfolder sub, and on Windows and macOS,
+    embedding:EasyNegative from easynegative.safetensors. The workers, which run Linux, look for
+    the file sub\\x and EasyNegative. Only the names this machine found change, in place.
+    """
+    prompt = (
+        "a \\(red\\) fox, embedding:sub\\x, (embedding:sub\\y:1.2), embedding:old\\\\(v1)\\z, "
+        "embedding:gone\\w, C:\\notes\\x, embedding:EasyNegative, embedding:,Bad,, lowres"
+    )
+    workflow: dict[str, Any] = {
+        "4": {
+            "class_type": "CheckpointLoaderSimple",
+            "inputs": {"ckpt_name": "SD1.5\\3d\\disney.safetensors"},
+        },
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt}},
+        "7": {"class_type": "StudioPrompts", "inputs": {"prompts": [{"text": "embedding:sub\\x"}]}},
+        # Text that isn't a prompt can look like one.
+        "8": {"class_type": "StudioRegexReplace", "inputs": {"pattern": "embedding:\\S+,?\\s*"}},
+        "9": {
+            "class_type": "DeadlineTextValues",
+            "inputs": {"values": "embedding:sub\\x, fox\nowl"},
+            "_meta": {"deadline_items": ["embedding:sub\\x, fox", "owl"]},
+        },
+        # ComfyUI here loads Fox, by its name with the comma, so that's left as it is.
+        "10": {"class_type": "CLIPTextEncode", "inputs": {"text": "embedding:Fox, a fox"}},
+    }
+    original = copy.deepcopy(workflow)
+    names = {
+        "sub\\x": "sub/x",
+        "sub\\y": "sub/y",
+        "old\\(v1)\\z": "old/(v1)/z",
+        "EasyNegative": "easynegative",
+        "Bad": "bad",
+        "Fox,": "Fox,",
+        "Fox": "fox",
+    }
+    written = submit.with_embedding_names(workflow, names)
+    # Model names are with_forward_slash_model_names's.
+    assert written["4"] == workflow["4"]
+    # The escaped parentheses stay, in a name too, and so does the rest of the prompt.
+    assert written["6"]["inputs"]["text"] == (
+        "a \\(red\\) fox, embedding:sub/x, (embedding:sub/y:1.2), embedding:old/\\(v1)/z, "
+        "embedding:gone\\w, C:\\notes\\x, embedding:easynegative, embedding:,bad,, lowres"
+    )
+    assert written["7"]["inputs"]["prompts"] == [{"text": "embedding:sub/x"}]
+    assert written["8"] == workflow["8"]
+    assert written["9"]["inputs"]["values"] == "embedding:sub/x, fox\nowl"
+    assert written["9"]["_meta"]["deadline_items"] == ["embedding:sub/x, fox", "owl"]
+    assert written["10"] == workflow["10"]
+    # Written so, ComfyUI on a worker reads the names it loads here.
+    assert [e.names for e in submit.prompt_embeddings(written["6"]["inputs"]["text"])] == [
+        ("sub/x,", "sub/x"),
+        ("sub/y",),
+        ("old/(v1)/z,", "old/(v1)/z"),
+        ("gone\\w,", "gone\\w"),
+        ("easynegative,", "easynegative"),
+        (",bad,,", "bad"),
+    ]
+    assert workflow == original
+
+
+def test_each_line_of_text_values_is_written_as_its_own_prompt():
+    """
+    A list of prompts that runs as one task reads its Text Values node's values, so each line is
+    written as workflow_embeddings reads it, and its line breaks stay.
+    """
+    values = "a)\r\n(embedding:sub\\x)\n(embedding:sub\\x\n)"
+    workflow = {"1": {"class_type": "DeadlineTextValues", "inputs": {"values": values}}}
+    assert submit.workflow_embeddings(workflow) == [("sub\\x",)]
+    written = submit.with_embedding_names(workflow, {"sub\\x": "sub/x"})
+    # In the second line only: in the third, it's not an embedding.
+    assert written["1"]["inputs"]["values"] == "a)\r\n(embedding:sub/x)\n(embedding:sub\\x\n)"
+
+
+@pytest.mark.parametrize("names", [{}, {"sub\\x": "sub\\x"}], ids=["none", "the same"])
+def test_the_jobs_copy_is_the_workflow_when_no_embedding_name_changes(names):
+    workflow = {"6": {"class_type": "CLIPTextEncode", "inputs": {"text": "embedding:sub\\x"}}}
+    assert submit.with_embedding_names(workflow, names) is workflow
+
+
 KJ_API = {
     "1": {"class_type": "KSampler", "inputs": {}},
     "2": {"class_type": "ImageResizeKJv2", "inputs": {}},

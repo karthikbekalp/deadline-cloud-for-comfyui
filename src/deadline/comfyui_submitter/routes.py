@@ -32,7 +32,13 @@ from server import PromptServer
 from yarl import URL
 
 from .get_local_assets import (
+    EMBEDDINGS,
+    MAX_EMBEDDING_FOLDERS,
     LocalAssets,
+    LocalEmbedding,
+    embedding_files_label,
+    embedding_label,
+    find_workflow_local_embeddings,
     find_workflow_local_models,
     get_local_assets,
     model_name,
@@ -68,6 +74,7 @@ from .submit import (
     template_defines_parameter,
     template_host_requirements,
     validate_api_workflow,
+    with_embedding_names,
     with_forward_slash_model_names,
     workflow_models,
     write_private_text,
@@ -182,6 +189,9 @@ class _Prepared:
     attaches_models: bool = True
     found_models: set[str] = field(default_factory=set)
     removed_models: set[str] = field(default_factory=set)
+    # The textual-inversion embeddings the prompts name, by the name the panel shows, with this
+    # machine's files for each, which local_models has too.
+    embeddings: dict[str, LocalEmbedding] = field(default_factory=dict)
     # The custom node packs the workflow uses, by folder or file name.
     local_nodes: dict[str, Path] = field(default_factory=dict)
     installed_nodes: _InstalledNodes | None = None
@@ -765,6 +775,11 @@ def _prepare(
             body.get("ui_workflow"), workflow
         )
         prepared.found_models = {model_name(key) for key in prepared.local_models}
+    prepared.embeddings = _local_embeddings(workflow, prepared.attaches_models)
+    for embedding in prepared.embeddings.values():
+        for key, path in embedding.files.items():
+            prepared.local_models.setdefault(key, path)
+            prepared.model_directories.setdefault(key, EMBEDDINGS)
     prepared.model_warnings = _model_warnings(workflow, prepared.local_models, prepared)
     prepared.warnings.extend(prepared.model_warnings)
     # A template without Custom Nodes Directory can't load attached packs on the worker.
@@ -893,20 +908,23 @@ def _model_warnings(
     workflow: dict[str, Any], attached: dict[str, Path], prepared: _Prepared
 ) -> list[str]:
     """
-    Warnings for loaded models that aren't attached, one for each reason. attached is by model
-    ID. Only a model with no file on this machine gets the advice to put it in the models folder.
+    Warnings for loaded models and named embeddings that aren't attached, one for each reason.
+    attached is by model ID. Only a model with no file on this machine gets the advice to put it
+    in the models folder.
     """
     names = {model_name(key) for key in attached}
     unattached = [name for name in workflow_models(workflow) if name not in names]
+    embeddings = _embedding_warnings(attached, prepared)
     if not unattached:
-        return []
+        return embeddings
     fails = "The job fails unless the workers already have it."
     if not prepared.attaches_models:
         return [
             (
                 f"{', '.join(unattached)} won't be attached, since the job template has no "
                 f"ModelDirectory parameter to attach models through. {fails}"
-            )
+            ),
+            *embeddings,
         ]
     missing = [name for name in unattached if name not in prepared.found_models]
     removed = [name for name in unattached if name in prepared.removed_models]
@@ -931,6 +949,82 @@ def _model_warnings(
         warnings.append(
             f"{', '.join(failed)} won't be attached, since it couldn't be copied into the job "
             f"bundle. {fails}"
+        )
+    return [*warnings, *embeddings]
+
+
+def _embedding_warnings(attached: dict[str, Path], prepared: _Prepared) -> list[str]:
+    """
+    Warnings for the embeddings the prompts name that aren't attached, one for each reason. On
+    the worker, ComfyUI leaves an embedding it doesn't find out of the prompt, and says so only in
+    its server's log.
+    """
+    skipped = "ComfyUI on the workers leaves it out of the prompt unless they already have it."
+    template: list[str] = []
+    missing: list[str] = []
+    unsearched: list[str] = []
+    removed: list[str] = []
+    failed: list[str] = []
+    warnings: list[str] = []
+    for name, embedding in prepared.embeddings.items():
+        if any(key in attached for key in embedding.files):
+            continue
+        shown = embedding_label(name)
+        if not prepared.attaches_models:
+            template.append(shown)
+        elif not embedding.files and embedding.refused:
+            warnings.append(
+                f"{shown} won't be attached, since a link in the embeddings folder leads to its "
+                f"file on this machine, {embedding_files_label(embedding.refused)}, and only a file whose "
+                "name ends in a model extension, such as .safetensors or .pt, is attached through "
+                f"a link. {skipped}"
+            )
+        elif not embedding.files and embedding.capitals:
+            files = embedding_files_label(embedding.capitals)
+            spelled = (
+                f"its files on this machine, {files}, are"
+                if len(embedding.capitals) > 1
+                else f"its file on this machine, {files}, is"
+            )
+            warnings.append(
+                f"{shown} won't be attached, since {spelled} spelled with other capitals, and "
+                "ComfyUI on the workers, which run Linux, tells capitals apart. Write the name as "
+                f"the file is spelled so that the job attaches it. {skipped}"
+            )
+        elif not embedding.files and embedding.unsearched:
+            unsearched.append(shown)
+        elif not embedding.files:
+            missing.append(shown)
+        elif all(model_name(key) in prepared.removed_models for key in embedding.files):
+            removed.append(shown)
+        else:
+            failed.append(shown)
+    if template:
+        warnings.append(
+            f"{', '.join(template)} won't be attached, since the job template has no "
+            f"ModelDirectory parameter to attach models through. {skipped}"
+        )
+    if missing:
+        warnings.append(
+            f"{', '.join(missing)} won't be attached. Put it in this machine's ComfyUI "
+            "embeddings folder so that the job attaches it. Otherwise, ComfyUI leaves it out of "
+            "the prompt unless the workers already have it."
+        )
+    if unsearched:
+        warnings.append(
+            f"{', '.join(unsearched)} won't be attached, since it isn't in the first "
+            f"{MAX_EMBEDDING_FOLDERS:,} folders of ComfyUI's embeddings folders, and the "
+            f"submitter doesn't search more. {skipped}"
+        )
+    if removed:
+        warnings.append(
+            f"{', '.join(removed)} won't be attached, since you removed it under Attachments. "
+            f"{skipped}"
+        )
+    if failed:
+        warnings.append(
+            f"{', '.join(failed)} won't be attached, since it couldn't be copied into the job "
+            f"bundle. {skipped}"
         )
     return warnings
 
@@ -992,6 +1086,27 @@ def _local_model_paths(
     except Exception:
         logger.exception("Couldn't resolve local models")
         return {}, {}
+
+
+def _local_embeddings(workflow: dict[str, Any], attaches_models: bool) -> dict[str, LocalEmbedding]:
+    """
+    The embeddings the workflow's prompts name, with this machine's files for each when the job
+    template can attach models. A failed lookup finds none, so each gets a warning.
+    """
+    try:
+        return find_workflow_local_embeddings(
+            workflow, folder_paths.folder_names_and_paths if attaches_models else {}
+        )
+    except Exception:
+        logger.exception("Couldn't resolve the embeddings the prompts name")
+        return find_workflow_local_embeddings(workflow, {})
+
+
+def _job_embedding_names(prepared: _Prepared) -> dict[str, str]:
+    """For with_embedding_names: each embedding name in the prompts that this machine has."""
+    return {
+        name: new for found in prepared.embeddings.values() for name, new in found.names.items()
+    }
 
 
 def _file_inputs(workflow: dict[str, Any]) -> dict[str, frozenset[str]] | None:
@@ -1441,8 +1556,11 @@ async def _build_bundle(
     defined = {parameter.get("name") for parameter in definitions if isinstance(parameter, dict)}
     bundle_dir, workflow_path = create_job_bundle(
         template,
-        # On Windows, with its model names written with /, as the workers list them.
-        with_forward_slash_model_names(tasks.workflow),
+        # On Windows, with its model names written with /, as the workers list them, and the
+        # embeddings this machine has named as the workers load them.
+        with_embedding_names(
+            with_forward_slash_model_names(tasks.workflow), _job_embedding_names(prepared)
+        ),
         _workflow_name(body),
         _submissions_dir(),
         requirements=requirements,

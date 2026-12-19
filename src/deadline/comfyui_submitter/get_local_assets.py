@@ -4,9 +4,10 @@ Finds the local files an API-format ComfyUI workflow reads (input images, videos
 but not custom nodes) and writes them to a job bundle's asset_references.yaml. Only the inputs
 that ComfyUI's node definitions mark as files, or offer files in, are read, and only files in
 ComfyUI's input, output and temp folders are attached. Model files are not part of that scan. A
-model the workflow loads is attached at its original path when the job template supports mapped
-model roots; otherwise it is staged into the job's model directory. A custom node pack the
-workflow uses is staged into the job's custom nodes directory.
+model the workflow loads, or a textual-inversion embedding that a prompt names, is attached at its
+original path when the job template supports mapped model roots; otherwise it is staged into the
+job's model directory. A custom node pack the workflow uses is staged into the job's custom nodes
+directory.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PurePosixPath
@@ -30,6 +32,7 @@ from .submit import (
     leads_inside,
     list_input_folders,
     real_path,
+    workflow_embeddings,
     workflow_models,
     write_private_text,
 )
@@ -85,8 +88,38 @@ CORE_FILE_INPUTS: dict[str, frozenset[str]] = {
 }
 # folder_paths.folder_names_and_paths maps a folder type to (directories, extensions).
 ModelFolders = Mapping[str, Sequence[Any]]
+# The model folder type that ComfyUI's text encoders load textual-inversion embeddings from.
+EMBEDDINGS = "embeddings"
+# What ComfyUI's load_embed (comfy/sd1_clip.py) adds to an embedding's name, in order: nothing,
+# then each extension. Not the folder type's extensions.
+_EMBEDDING_EXTENSIONS = ("", ".safetensors", ".pt", ".bin")
+# The most folders searched for embeddings, each embeddings folder and the folders inside it.
+MAX_EMBEDDING_FOLDERS = 10_000
+# The platforms where ComfyUI finds a file whatever the capitals of its name.
+_IGNORES_CAPITALS = ("win32", "darwin")
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class LocalEmbedding:
+    """This machine's files for a textual-inversion embedding that a prompt names."""
+
+    # Each file ComfyUI could load for it, by model ID, such as embeddings/easynegative.safetensors.
+    # ComfyUI loads one of them; which one isn't fixed.
+    files: dict[str, Path] = field(default_factory=dict)
+    # Each name for it in the prompts that ComfyUI here loads files by, to the name that the job's
+    # copy of the workflow writes, so that the workers load them: with / between folders, and as
+    # the files spell it.
+    names: dict[str, str] = field(default_factory=dict)
+    # When it has no files: those whose names differ only in capitals, which the workers, which
+    # run Linux, don't load, by their names in the embeddings folder.
+    capitals: tuple[str, ...] = ()
+    # When it has no files: those that a link leads to outside the embeddings folder, which
+    # aren't attached, since their names don't end in a model extension.
+    refused: tuple[str, ...] = ()
+    # When it has no files: whether some of the embeddings folders weren't searched.
+    unsearched: bool = False
 
 
 @dataclass
@@ -753,6 +786,352 @@ def find_workflow_local_models(
             found[model_id(folder, name)] = path
             directories[model_id(folder, name)] = folder
     return found, directories
+
+
+def find_workflow_local_embeddings(
+    api_workflow: Any, folders: ModelFolders, platform: str = sys.platform
+) -> dict[str, LocalEmbedding]:
+    """
+    The textual-inversion embeddings the workflow's prompts name, as workflow_embeddings lists
+    them, by PromptEmbedding.name, with this machine's files for each. A file is found as
+    ComfyUI's load_embed finds it, in the embeddings folders: the name as it is, then with
+    .safetensors, .pt and .bin, in each embeddings folder and in every folder inside one. A name
+    that leads out of the folder isn't one, and neither is a file that a link inside the folder
+    leads to, unless its name ends in one of the folder type's extensions.
+
+    ComfyUI on Windows and macOS (platform) finds a file whatever the capitals of its name, and
+    the workers, which run Linux, don't. When the files found that way have one spelling, they're
+    attached, and LocalEmbedding.names says how the job's copy of the workflow writes the name.
+    A name with no file is logged and has none.
+    """
+    if not isinstance(api_workflow, dict):
+        return {}
+    lookups = workflow_embeddings(api_workflow)
+    search = _EmbeddingSearch(folders) if lookups else None
+    found: dict[str, LocalEmbedding] = {}
+    for names in lookups:
+        embedding = found.setdefault(names[-1], LocalEmbedding())
+        if search is not None:
+            search.find(names, platform in _IGNORES_CAPITALS, embedding)
+    for name, embedding in found.items():
+        embedding.files = dict(sorted(embedding.files.items()))
+        if embedding.files:
+            embedding.capitals, embedding.refused, embedding.unsearched = (), (), False
+        else:
+            logger.warning("No local file for the embedding %r", _shown(name))
+    return dict(sorted(found.items()))
+
+
+class _EmbeddingSearch:
+    """
+    Finds embeddings' files as ComfyUI's load_embed does. The folders are walked once, and what's
+    in each is indexed by name, so a name is only looked for in the folders that have it.
+    """
+
+    def __init__(self, folders: ModelFolders):
+        # Each embeddings folder, with its real path.
+        self.roots: list[tuple[Path, Path]] = []
+        # Each folder searched, followed links too, in order, by its root's index in roots.
+        self.folders: list[tuple[int, Path]] = []
+        # Whether every folder was searched.
+        self.complete = True
+        # What's in each folder, and each by its name in lowercase.
+        self._listings: dict[Path, tuple[frozenset[str], dict[str, str]]] = {}
+        # The folders each name is in, by its name in lowercase, as indexes into folders.
+        self._index: dict[str, list[int]] = {}
+        roots, extensions = _folder_entry(folders.get(EMBEDDINGS))
+        self.extensions = extensions
+        seen: set[str] = set()
+        for root in roots:
+            top = Path(os.path.normpath(root))
+            try:
+                self.roots.append((top, real_path(top)))
+                self._walk(top, seen)
+            except (OSError, ValueError):
+                continue
+            if not self.complete:
+                logger.warning(
+                    "Not searching for embeddings in more than %d folders", len(self.folders)
+                )
+                break
+
+    def _walk(self, top: Path, seen: set[str]) -> None:
+        """
+        Lists the last root's folder and every folder in it, following links, as os.walk does,
+        top down and each folder's folders by name. Only a link's real path is looked up, as the
+        others' follow from their parents', and each real folder is listed once.
+        """
+        pending = [(top, os.path.realpath(top))]
+        while pending:
+            folder, real = pending.pop()
+            # A link to a folder above it would otherwise be followed forever.
+            if real in seen:
+                continue
+            if len(self.folders) >= MAX_EMBEDDING_FOLDERS:
+                self.complete = False
+                return
+            try:
+                with os.scandir(folder) as listing:
+                    entries = list(listing)
+            except OSError:
+                continue
+            seen.add(real)
+            subfolders = []
+            for entry in entries:
+                try:
+                    if entry.is_dir():
+                        subfolders.append(entry)
+                except OSError:
+                    pass
+            _, lowered = self._listed(folder, [entry.name for entry in entries])
+            for name in lowered:
+                self._index.setdefault(name, []).append(len(self.folders))
+            self.folders.append((len(self.roots) - 1, folder))
+            for entry in sorted(subfolders, key=lambda entry: entry.name, reverse=True):
+                try:
+                    linked = entry.is_symlink() or entry.is_junction()
+                except OSError:
+                    linked = True
+                inside = os.path.realpath(entry.path) if linked else os.path.join(real, entry.name)
+                pending.append((Path(entry.path), inside))
+
+    def _listed(
+        self, folder: Path, entries: Iterable[str]
+    ) -> tuple[frozenset[str], dict[str, str]]:
+        names = sorted(set(entries))
+        lowered: dict[str, str] = {}
+        for name in names:
+            lowered.setdefault(name.lower(), name)
+        self._listings[folder] = frozenset(names), lowered
+        return self._listings[folder]
+
+    def _listing(self, folder: Path) -> tuple[frozenset[str], dict[str, str]]:
+        """What's in a folder, and each by its name in lowercase."""
+        if folder in self._listings:
+            return self._listings[folder]
+        try:
+            entries = os.listdir(folder)
+        except OSError:
+            entries = []
+        return self._listed(folder, entries)
+
+    def _file(self, folder: Path, parts: Sequence[str], exact: bool) -> Path | None:
+        """
+        The file at parts inside folder, with each name spelled as it is, or else only matching
+        in lowercase. The folder's own listing decides, so the check is the same on every OS.
+        """
+        path = folder
+        for part in parts:
+            names, lowered = self._listing(path)
+            if part in names:
+                spelled: str | None = part
+            else:
+                spelled = None if exact else lowered.get(part.lower())
+            if spelled is None:
+                return None
+            path = path / spelled
+        try:
+            return path if path.is_file() else None
+        except (OSError, ValueError):
+            return None
+
+    def _attachable(self, path: Path, real_root: Path) -> bool:
+        """
+        Whether a file found for a name can be attached. A link in the embeddings folder can lead
+        anywhere, and the name as it is, without an extension, is tried first, so a file that a
+        link leads to outside the folder is attached only when it's named like a model.
+        """
+        if os.path.splitext(path.name)[1].lower() in self.extensions:
+            return True
+        return leads_inside(path, real_root)
+
+    def _candidates(self, root: int, parts: Sequence[str]) -> list[int]:
+        """The folders of a root, in order, that have what parts starts with."""
+        if len(parts) > 1:
+            keys = [parts[0].lower()]
+        else:
+            keys = [(parts[0] + extension).lower() for extension in _EMBEDDING_EXTENSIONS]
+        return sorted(
+            {
+                index
+                for key in keys
+                for index in self._index.get(key, ())
+                if self.folders[index][0] == root
+            }
+        )
+
+    def find(self, names: Sequence[str], ignores_capitals: bool, into: LocalEmbedding) -> None:
+        """
+        Adds an embedding's files to into, from the first of names that ComfyUI here loads a file
+        for, as ComfyUI tries them, or else what it found that can't be attached.
+        """
+        for name in names:
+            if self._find(name, ignores_capitals, into):
+                return
+        if not self.complete:
+            into.unsearched = True
+
+    def _find(self, name: str, ignores_capitals: bool, into: LocalEmbedding) -> bool:
+        """
+        Adds the files ComfyUI here loads for one name to into. In each folder, that's the first
+        of the name and the names with each extension that's a file, spelled as the name is or,
+        with ignores_capitals, otherwise. Returns whether there was one, attached or not.
+        """
+        exact: dict[str, Path] = {}
+        written: str | None = None
+        respelled: dict[str, dict[str, Path]] = {}
+        capitals: list[str] = []
+        refused: list[str] = []
+        found = False
+        named = _name_parts(name)
+        if not named:
+            return False
+        for root, (top, real_root) in enumerate(self.roots):
+            for index in self._candidates(root, named):
+                folder = self.folders[index][1]
+                # As load_embed does, the name is joined onto each folder, and names a file only
+                # inside it. So ../embeddings/x is in a folder named embeddings, not in the rest.
+                try:
+                    inside = _Resolver._contained(folder, name)
+                except (OSError, ValueError, TypeError):
+                    continue
+                if inside is None:
+                    continue
+                parts = inside.relative_to(os.path.normpath(folder)).parts
+                near = False
+                for extension in _EMBEDDING_EXTENSIONS:
+                    candidate = (*parts[:-1], parts[-1] + extension)
+                    path = self._file(folder, candidate, exact=True)
+                    spelled = path is not None
+                    if path is None:
+                        path = self._file(folder, candidate, exact=False)
+                        if path is None:
+                            continue
+                        if not ignores_capitals:
+                            # Neither ComfyUI here nor on the workers loads it. Spelled as the
+                            # first such file is, the name would load that file from this folder.
+                            if not near and self._attachable(path, real_root):
+                                capitals.append(_relative_name(top, path))
+                            near = True
+                            continue
+                    found = True
+                    relative = _relative_name(top, path)
+                    key = model_id(EMBEDDINGS, relative)
+                    if not self._attachable(path, real_root):
+                        refused.append(relative)
+                    elif spelled:
+                        exact.setdefault(key, path)
+                        written = written or _job_name(name, parts, candidate, extension)
+                    elif new := _job_name(name, parts, path.relative_to(folder).parts, extension):
+                        respelled.setdefault(new, {}).setdefault(key, path)
+                    else:
+                        capitals.append(relative)
+                    # ComfyUI loads this one from this folder, and doesn't look further in it.
+                    break
+        files: dict[str, Path] = {}
+        if exact and written:
+            # A file spelled as the name is comes first, as on the workers.
+            files, into.names[name] = exact, written
+        elif len(respelled) == 1:
+            [(new, files)] = respelled.items()
+            into.names[name] = new
+        else:
+            # Each spelling is another name, so the workers can't load them all.
+            capitals.extend(model_name(key) for same in respelled.values() for key in same)
+        into.files.update((key, path) for key, path in files.items() if key not in into.files)
+        into.capitals = tuple(dict.fromkeys([*into.capitals, *capitals]))
+        into.refused = tuple(dict.fromkeys([*into.refused, *refused]))
+        return found
+
+
+def _name_parts(name: str) -> tuple[str, ...]:
+    """
+    The parts of the file that name leads to inside any folder it names a file in, such as
+    ("x",) for ../embeddings/x, which leads back into a folder named embeddings. No parts for
+    a path of its own, such as /x, or D:x on Windows, which the workers read as a file's name.
+    """
+    try:
+        path = PurePath(os.path.normpath(name))
+    except (TypeError, ValueError):
+        return ()
+    if path.anchor:
+        return ()
+    parts = path.parts
+    climbs = 0
+    while climbs < len(parts) and parts[climbs] == os.pardir:
+        climbs += 1
+    # A name climbs back into a folder through as many folders as it climbs out of.
+    return parts[2 * climbs :]
+
+
+def _folder_entry(entry: Any) -> tuple[list[str], frozenset[str]]:
+    """
+    A folder type's directories and extensions, from its entry in folder_paths, or none of
+    either when the entry isn't one. Not "", which would be the current folder.
+    """
+    roots: Any = []
+    extensions: Any = ()
+    if entry:
+        try:
+            roots = entry[0]
+            extensions = entry[1] if len(entry) > 1 else ()
+        except (TypeError, KeyError, IndexError):
+            roots, extensions = [], ()
+    if isinstance(roots, (str, bytes)):
+        roots = []
+    try:
+        roots = [os.fspath(root) for root in roots if isinstance(root, (str, os.PathLike))]
+        lowered = frozenset(value.lower() for value in extensions if isinstance(value, str))
+    except TypeError:
+        return [], frozenset()
+    return [root for root in roots if isinstance(root, str) and root], lowered
+
+
+# Where a name's folders are split. On Windows, \ is one too.
+_SEPARATORS = re.compile(r"[\\/]" if os.name == "nt" else "/")
+
+
+def _job_name(
+    name: str, parts: Sequence[str], spelled: Sequence[str], extension: str
+) -> str | None:
+    """
+    name as the job's copy of the workflow writes it, so that ComfyUI on a worker finds the file
+    at spelled, the parts ComfyUI here found for it and their extension: with / between folders,
+    and each folder and file name spelled as the file's is. None when that can't be written in
+    name's place, as for a file whose extension has other capitals.
+    """
+    last = spelled[-1]
+    if extension:
+        if not last.endswith(extension):
+            return None
+        last = last[: -len(extension)]
+    respelled = [*spelled[:-1], last]
+    written = _SEPARATORS.split(name)
+    if written == list(parts):
+        if any(len(old) != len(new) for old, new in zip(written, respelled)):
+            return None
+        return "/".join(respelled)
+    # A name that ComfyUI reads after tidying it, such as ./x, is only written with /.
+    return _SEPARATORS.sub("/", name) if respelled == list(parts) else None
+
+
+def _relative_name(root: Path, path: Path) -> str:
+    return "/".join(path.relative_to(root).parts)
+
+
+def embedding_label(name: str) -> str:
+    """An embedding as the panel's warnings name it: as a prompt does, on one line."""
+    return f"embedding:{_shown(name)}"
+
+
+def embedding_files_label(names: Sequence[str]) -> str:
+    """Files in the embeddings folder, by name, as the panel's warnings list them."""
+    shown = [_shown(name) for name in names[:3]]
+    if len(names) > 3:
+        return ", ".join(shown) + f", and {len(names) - 3} more"
+    if len(shown) < 3:
+        return " and ".join(shown)
+    return ", ".join(shown[:-1]) + f", and {shown[-1]}"
 
 
 def _model_directories(ui_workflow: Any) -> dict[str, list[tuple[str, bool]]]:

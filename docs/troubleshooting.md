@@ -79,6 +79,12 @@ The warnings are under **Job name** in the panel. The popover says how many ther
 - "… won't be attached, since the job template has no ModelDirectory parameter …": a
   [custom job template](configuration.md#custom-job-templates) can't attach models unless it
   defines `ModelDirectory`.
+- "embedding:… won't be attached …": a prompt names a textual-inversion embedding that the job
+  can't attach, for the reason the warning gives. ComfyUI on the workers leaves it out of the
+  prompt. When this machine has the embedding, the job then renders a different image from a
+  local run. Put the file in ComfyUI's `models/embeddings` folder and click **Read the workflow
+  again**, or, when the warning says the workers tell capitals apart, write the name in the
+  prompt as the file is spelled. See [Embeddings](attachments.md#embeddings).
 - A custom node pack that can't be found, or that you removed: the job fails unless the workers
   already have the pack, such as from a custom nodes conda package.
 - A custom node pack that's large: see [Custom nodes](attachments.md#custom-nodes).
