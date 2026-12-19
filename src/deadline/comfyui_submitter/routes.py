@@ -43,6 +43,7 @@ from .get_local_assets import (
     write_asset_references,
 )
 from .model_paths import attach_model_paths
+from .prompt_check import Conversion, InputTypes, check_prompt, declared_input_types
 from .submit import (
     DEFAULT_WORKFLOW_NAME,
     PICKER_KINDS,
@@ -164,7 +165,8 @@ class _Prepared:
     """What a workflow submits with, before the job bundle exists."""
 
     # How the workflow runs as tasks, with the workflow to submit: its lists marked when the
-    # template runs them as tasks, and without the value nodes it doesn't split.
+    # template runs them as tasks, without the value nodes it doesn't split, and with its values
+    # as this ComfyUI reads them.
     tasks: TaskPlan
     # Job parameter values the submitter fills in. WorkflowFile isn't known until the bundle exists.
     values: dict[str, Any] = field(default_factory=dict)
@@ -186,6 +188,9 @@ class _Prepared:
     node_warnings: list[str] = field(default_factory=list)
     # The packs the artist chose not to attach, by name.
     removed_nodes: set[str] = field(default_factory=set)
+    # The values in the workflow to submit that this ComfyUI reads as others, which the job runs
+    # as it reads them.
+    conversions: list[Conversion] = field(default_factory=list)
 
 
 @dataclass
@@ -617,6 +622,88 @@ def _is_output_node(class_type: str) -> bool | None:
         return None
 
 
+# The node types whose inputs couldn't be read, which are logged once.
+_unreadable_inputs: set[str] = set()
+
+
+def _comfyui_input_types() -> InputTypes:
+    """
+    Reads the type of each input that this ComfyUI declares for a node, as its validate_inputs
+    reads them: a V3 node's with the dynamic inputs it has. It reads none without ComfyUI's nodes
+    module, and none of a node type it doesn't have or whose inputs can't be read. Each node type's
+    INPUT_TYPES() is read once, so call it again for each workflow.
+    """
+    try:
+        import nodes
+    except ImportError:
+        return lambda class_type, inputs: None
+    # What gives a V3 node's inputs with the dynamic ones it has, given its INPUT_TYPES() and its
+    # inputs, and the V3 node base class.
+    finalize: Any = None
+    v3_base: Any = None
+    try:
+        from comfy_api.internal import _ComfyNodeInternal
+        from comfy_api.latest import _io
+
+        finalize, v3_base = _io.get_finalized_class_inputs, _ComfyNodeInternal
+    except (ImportError, AttributeError):
+        # A ComfyUI from before V3 nodes, or one that moved them: a V3 node's INPUT_TYPES then
+        # has its inputs without the dynamic ones.
+        finalize = None
+    # By node type: a V3 node's INPUT_TYPES(), which get_finalized_class_inputs copies rather than
+    # changes, or the input types of another node, which don't depend on its inputs. None for a
+    # node type that this ComfyUI doesn't have or whose INPUT_TYPES() raised.
+    read: dict[str, tuple[bool, Any] | None] = {}
+
+    def definition(class_type: str) -> tuple[bool, Any] | None:
+        node_class = nodes.NODE_CLASS_MAPPINGS.get(class_type)
+        if node_class is None:
+            return None
+        if finalize is not None and issubclass(node_class, v3_base):
+            return True, node_class.INPUT_TYPES()
+        return False, declared_input_types(node_class.INPUT_TYPES())
+
+    def input_types(class_type: str, inputs: Any) -> dict[str, Any] | None:
+        try:
+            if class_type not in read:
+                # Stays None when reading it raises, so it's read once either way.
+                read[class_type] = None
+                read[class_type] = definition(class_type)
+            found = read[class_type]
+            if found is None:
+                return None
+            is_v3, value = found
+            return declared_input_types(finalize(value, inputs)[0]) if is_v3 else value
+        except Exception as e:  # noqa: BLE001 - one node's definition mustn't stop the plan.
+            if class_type not in _unreadable_inputs:
+                _unreadable_inputs.add(class_type)
+                logger.warning(
+                    "Deadline Cloud Submitter: couldn't read the inputs of %s, so the job runs its "
+                    "values as the workflow holds them: %s",
+                    _log_value(class_type),
+                    _log_value(e),
+                )
+            return None
+
+    return input_types
+
+
+def _check_prompt(prepared: _Prepared) -> None:
+    """
+    Writes the values of the workflow to submit as this ComfyUI reads them before it runs a
+    prompt. The workers' comfy run checks the workflow before their ComfyUI sees it, and refuses
+    values that ComfyUI converts, such as 0 or "" for a BOOLEAN, which a workflow saved before
+    one of its nodes gained or lost a widget can hold. A failure submits the values as they are.
+    """
+    try:
+        checked = check_prompt(prepared.tasks.workflow, _comfyui_input_types())
+    except Exception:
+        logger.exception("Deadline Cloud Submitter: couldn't read the workflow's values")
+        return
+    prepared.tasks.workflow = checked.workflow
+    prepared.conversions = checked.conversions
+
+
 def _prepare(
     body: dict[str, Any],
     workflow: dict[str, Any],
@@ -647,6 +734,9 @@ def _prepare(
         is_output=_is_output_node,
     )
     prepared = _Prepared(tasks=tasks, conda_channels=resolve_conda_channels(config))
+    # The job runs the workflow's values as this ComfyUI reads them, as a local run does, so the
+    # warnings that read the job's workflow read them so too, such as 0 for save_output.
+    _check_prompt(prepared)
     prepared.warnings.extend(tasks.warnings)
     # The job fails a task that saves nothing into the output folder, but only after it renders.
     if unsaved := unsaved_outputs_warning(tasks, _is_output_node):

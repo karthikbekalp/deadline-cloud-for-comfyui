@@ -1984,6 +1984,33 @@ def test_a_task_whose_values_dont_match_its_workflow_fails(tmp_path, workflow, v
     assert ran == {}
 
 
+def test_issue10_a_task_runs_the_values_the_submitter_wrote_as_they_are(tmp_path):
+    """
+    The submitter writes the job's workflow with its values as the artist's ComfyUI reads them, so
+    the task script converts none, and needs no node definitions. A list's value for the task
+    reaches what it feeds through a link, from the Create List that takes the value node's place,
+    which comfy run doesn't check as a value.
+    """
+    workflow = {
+        "1": LOADER,
+        "5": int_values(1, 2),
+        "3": sampler(seed=["5", 0], cfg=7.5),
+        "40": {
+            "class_type": "ADE_AnimateDiffSamplingSettings",
+            "inputs": {"batch_offset": 0, "noise_type": "FreeNoise", "adapt_denoise_steps": False},
+        },
+        "9": save(["3", 0]),
+    }
+    plan = tasks.plan_tasks(workflow)
+    [parameter] = plan.parameters
+    code, output, ran = run_task(tmp_path, plan.workflow, {parameter.name: "2"})
+    assert code == 0, output
+    assert ran["40"] == plan.workflow["40"]
+    assert ran["3"]["inputs"] == {"seed": ["5", 0], "cfg": 7.5, "model": ["1", 0]}
+    assert ran["5"] == {"class_type": "CreateList", "inputs": {"inputs.input0": 2}}
+    assert type(ran["5"]["inputs"]["inputs.input0"]) is int
+
+
 def _object_info_server(answer: bytes = b"{}"):
     """A stand-in for the worker's ComfyUI, which says it has no node of any type."""
     requests: list[str] = []

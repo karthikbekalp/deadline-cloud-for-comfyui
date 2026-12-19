@@ -194,13 +194,25 @@ and Comfy Desktop keeps it in its own location. The bundle's folder is named
 | File | Contents |
 |---|---|
 | `template.yaml` | The job template, with the description and host requirements you set, and a task parameter for each of the workflow's [lists](#workflows-with-lists) |
-| `<workflow name>_api.json` | The workflow in API format |
+| `<workflow name>_api.json` | The workflow in API format, with its values [as your ComfyUI reads them](#the-workflows-values) |
 | `asset_references.yaml` | The files the job attaches |
 | `local_models/` | Staged models, when the template cannot map their original folders |
 | `local_nodes/` | The attached custom node packs |
 
 Models attached from their original paths remain outside the bundle. Keep those files available
 until the bundle is submitted.
+
+### The workflow's values
+
+When ComfyUI runs a workflow, it converts a value of another type for an `INT`, `FLOAT`, `STRING`
+or `BOOLEAN` input, such as `0` for a `BOOLEAN`, which it reads as false. For a `BOOLEAN`, any text
+that isn't empty reads as true, including `"false"`, as it does in a local **Run**. A workflow can
+hold such values when a node's inputs changed after it was saved. The workers' `comfy run` checks
+each value's type before it runs the workflow, and refuses them. So `<workflow name>_api.json`
+holds each one as your ComfyUI converts it, and your saved workflow isn't changed.
+
+The extension reads the inputs' types from your ComfyUI and its custom nodes. The values of nodes
+that your ComfyUI doesn't have, and the values that it refuses, are left as they are.
 
 The bundle is deleted once its job is created, or when you cancel. A failed submission's bundle is
 kept, so you can look into it, and deleted once it's a day old, the next time ComfyUI starts or you

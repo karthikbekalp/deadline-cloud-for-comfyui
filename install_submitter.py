@@ -77,6 +77,7 @@ RUNTIME_FILES = (
     PACKAGE_DIR / "comfy_cli_job_template.yaml",
     PACKAGE_DIR / "get_local_assets.py",
     PACKAGE_DIR / "model_paths.py",
+    PACKAGE_DIR / "prompt_check.py",
     PACKAGE_DIR / "routes.py",
     PACKAGE_DIR / "submit.py",
     PACKAGE_DIR / "tasks.py",

@@ -25,6 +25,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from deadline.comfyui_submitter import submit
+from deadline.comfyui_submitter.prompt_check import check_prompt
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="The fake CLI is a POSIX shell script")
 
@@ -1991,6 +1992,413 @@ def test_jobs_attaches_local_models_through_mapped_original_roots(comfy, monkeyp
     sent = bridge_requests(requests)[0]["request"]["parameters"]
     assert sent["ComfyModelRoot0"] == str(checkpoint.parent)
     assert sent.get("ModelDirectory", "") == ""
+
+
+def _node_definitions(monkeypatch, definitions: dict[str, Any]) -> None:
+    """Stands in for ComfyUI's nodes module, with each node type's INPUT_TYPES(), or a class."""
+    classes = {
+        class_type: (
+            definition
+            if isinstance(definition, type)
+            else type(class_type, (), {"INPUT_TYPES": classmethod(lambda cls, d=definition: d)})
+        )
+        for class_type, definition in definitions.items()
+    }
+    monkeypatch.setitem(
+        sys.modules,
+        "nodes",
+        types.SimpleNamespace(NODE_CLASS_MAPPINGS=classes, LOADED_MODULE_DIRS={}),
+    )
+
+
+def _bundled_workflow(comfy, workflow: dict, **body: Any) -> dict:
+    """The API workflow in the bundle that /deadline/bundle saves, which runs no Deadline tool."""
+    status, response = run(
+        call(comfy, "/deadline/bundle", {"workflow": workflow, "name": "fox", **body})
+    )
+    assert status == 200, response
+    return json.loads((Path(response["job_bundle"]) / "fox_api.json").read_text())
+
+
+# As in AnimateDiff-Evolved's Sample Settings and AdvancedLivePortrait, whose published samples
+# hold 0 and "" for a BOOLEAN.
+SAMPLE_SETTINGS = {
+    "required": {
+        "batch_offset": ("INT", {"default": 0}),
+        "noise_type": (["default", "FreeNoise"],),
+    },
+    "optional": {
+        "seed_override": ("INT", {"forceInput": True}),
+        "adapt_denoise_steps": ("BOOLEAN", {"default": False}),
+    },
+}
+LIVE_PORTRAIT = {
+    "required": {
+        "crop_factor": ("FLOAT", {"default": 1.7, "min": 1.5, "max": 2.5}),
+        "tracking_src_vid": ("BOOLEAN", {"default": False}),
+        "command": ("STRING", {"multiline": True, "default": ""}),
+    },
+    "optional": {"src_images": ("IMAGE",)},
+}
+KSAMPLER = {
+    "required": {"model": ("MODEL",), "seed": ("INT", {"default": 0}), "cfg": ("FLOAT", {})}
+}
+
+
+class _SaveImage:
+    OUTPUT_NODE = True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {"images": ("IMAGE",), "filename_prefix": ("STRING", {"default": "x"})},
+            "hidden": {"prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"},
+        }
+
+
+DEFINITIONS = {
+    "ADE_AnimateDiffSamplingSettings": SAMPLE_SETTINGS,
+    "AdvancedLivePortrait": LIVE_PORTRAIT,
+    "KSampler": KSAMPLER,
+    "SaveImage": _SaveImage,
+}
+
+
+def test_issue10_bundles_hold_values_as_comfyui_reads_them(comfy, monkeypatch):
+    """
+    ComfyUI converts each INT, FLOAT, STRING and BOOLEAN value with int(), float(), str() and
+    bool() before it runs a prompt, so a local run takes 0 or "" for a BOOLEAN. The workers' comfy
+    run refuses them ("expected BOOLEAN, got int"), so the job's workflow holds them as ComfyUI
+    reads them.
+    """
+    _node_definitions(monkeypatch, DEFINITIONS)
+    workflow: dict[str, Any] = {
+        "3": {"class_type": "KSampler", "inputs": {"model": ["4", 0], "seed": "5", "cfg": True}},
+        # A node type this ComfyUI doesn't have, which the workers may.
+        "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "m.safetensors"}},
+        "9": {"class_type": "SaveImage", "inputs": {"images": ["3", 0], "filename_prefix": 7}},
+        "40": {
+            "class_type": "ADE_AnimateDiffSamplingSettings",
+            "inputs": {
+                "batch_offset": 0.0,
+                "noise_type": "FreeNoise",
+                "seed_override": ["3", 0],
+                "adapt_denoise_steps": 0,
+            },
+        },
+        "41": {
+            "class_type": "ADE_AnimateDiffSamplingSettings",
+            "inputs": {"batch_offset": "2", "noise_type": "default", "adapt_denoise_steps": 1},
+        },
+        "28": {
+            "class_type": "AdvancedLivePortrait",
+            "inputs": {
+                "crop_factor": {"__value__": "1.5"},
+                "tracking_src_vid": "",
+                "command": "",
+                "src_images": ["9", 0],
+            },
+        },
+        # Values that ComfyUI refuses, which the worker reports as a local run does.
+        "29": {
+            "class_type": "AdvancedLivePortrait",
+            "inputs": {"crop_factor": "wide", "tracking_src_vid": True, "command": ["7"]},
+        },
+        "30": {"class_type": "KSampler", "inputs": {"model": ["4", 0], "seed": None, "cfg": "x"}},
+        "50": {"class_type": "StudioSampler", "inputs": {"enabled": 0, "seed": "5"}},
+    }
+    expected = copy.deepcopy(workflow)
+    expected["3"]["inputs"].update(seed=5, cfg=1.0)
+    expected["9"]["inputs"]["filename_prefix"] = "7"
+    expected["40"]["inputs"]["adapt_denoise_steps"] = False
+    expected["41"]["inputs"].update(batch_offset=2, adapt_denoise_steps=True)
+    expected["28"]["inputs"].update(crop_factor=1.5, tracking_src_vid=False)
+    written = _bundled_workflow(comfy, workflow)
+    assert written == expected
+    assert written["40"]["inputs"]["adapt_denoise_steps"] is False
+    assert written["41"]["inputs"]["adapt_denoise_steps"] is True
+    # 0.0 for an INT is the same JSON number as 0, which comfy run takes.
+    assert written["40"]["inputs"]["batch_offset"] == 0
+
+
+def test_issue10_a_workflow_that_runs_as_tasks_holds_its_values_as_comfyui_reads_them(
+    comfy, monkeypatch
+):
+    """Its lists stay marked for the task script, which puts each task's value in a Create List."""
+    _node_definitions(monkeypatch, DEFINITIONS)
+    workflow = _values_workflow(
+        **{
+            "40": {
+                "class_type": "ADE_AnimateDiffSamplingSettings",
+                "inputs": {"batch_offset": 0, "noise_type": "FreeNoise", "adapt_denoise_steps": ""},
+            }
+        }
+    )
+    workflow["3"]["inputs"]["cfg"] = "7.5"
+    written = _bundled_workflow(comfy, workflow)
+    assert written["3"]["inputs"] == {"seed": ["5", 0], "model": ["4", 0], "cfg": 7.5}
+    assert written["5"]["class_type"] == "DeadlineIntValues"
+    assert written["5"]["_meta"]["deadline_task"] == "seed"
+    assert written["40"]["inputs"]["adapt_denoise_steps"] is False
+
+
+def test_issue10_the_artists_workflow_is_left_as_it_is(comfy, monkeypatch):
+    """Only the job's copy changes. The plan reads the workflow as the panel sent it."""
+    _node_definitions(monkeypatch, DEFINITIONS)
+    workflow = {
+        **copy.deepcopy(WORKFLOW),
+        "40": {
+            "class_type": "ADE_AnimateDiffSamplingSettings",
+            "inputs": {"batch_offset": 0, "noise_type": "FreeNoise", "adapt_denoise_steps": 0},
+        },
+    }
+    original = copy.deepcopy(workflow)
+    routes = comfy.routes
+    template = submit.resolve_job_template()
+    prepared = routes._prepare({"workflow": workflow}, workflow, template, submit.load_config())
+    assert workflow == original
+    assert prepared.tasks.workflow["40"]["inputs"]["adapt_denoise_steps"] is False
+    assert [(c.node_id, c.input, c.value, c.converted) for c in prepared.conversions] == [
+        ("40", "adapt_denoise_steps", 0, False)
+    ]
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    # The only warning is WORKFLOW's own, about its checkpoint: ComfyUI takes these values.
+    [warning] = plan["warnings"]
+    assert "m.safetensors" in warning
+
+
+def _comfy_api(monkeypatch, finalize) -> type:
+    """
+    Stands in for ComfyUI's comfy_api, with V3 nodes' base class, which it returns. Without
+    finalize, its _io has no get_finalized_class_inputs, as if ComfyUI had renamed it.
+    """
+    base = type("_ComfyNodeInternal", (), {})
+    internal = types.SimpleNamespace(_ComfyNodeInternal=base)
+    io_module = types.SimpleNamespace(
+        **({} if finalize is None else {"get_finalized_class_inputs": finalize})
+    )
+    latest = types.SimpleNamespace(_io=io_module)
+    api = types.SimpleNamespace(internal=internal, latest=latest)
+    modules = {
+        "comfy_api": api,
+        "comfy_api.internal": internal,
+        "comfy_api.latest": latest,
+        "comfy_api.latest._io": io_module,
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    return base
+
+
+def test_issue10_v3_nodes_are_read_with_the_dynamic_inputs_they_have(comfy, monkeypatch):
+    """
+    validate_inputs reads a V3 node's inputs from get_finalized_class_inputs, which adds those of
+    the option a dynamic combo chose, named under the combo.
+    """
+    calls = []
+
+    def finalize(definition, inputs, include_hidden=False):
+        calls.append(dict(inputs))
+        required = dict(definition["required"])
+        required[f"mode.{inputs['mode']}"] = ("FLOAT", {})
+        return {"required": required, "optional": {}}, None, {}
+
+    base = _comfy_api(monkeypatch, finalize)
+    dynamic: dict[str, Any] = {
+        "required": {"mode": ("COMFY_DYNAMICCOMBO_V3", {}), "enabled": ("BOOLEAN",)}
+    }
+    _node_definitions(
+        monkeypatch,
+        {
+            **DEFINITIONS,
+            "StudioDynamic": type(
+                "StudioDynamic", (base,), {"INPUT_TYPES": classmethod(lambda cls: dynamic)}
+            ),
+            "StudioLegacy": {"required": {"enabled": ("BOOLEAN",)}},
+        },
+    )
+    workflow = {
+        **copy.deepcopy(WORKFLOW),
+        "20": {
+            "class_type": "StudioDynamic",
+            "inputs": {"mode": "a", "mode.a": "0.5", "mode.b": "x", "enabled": 0},
+        },
+        "21": {"class_type": "StudioDynamic", "inputs": {"mode": "b", "mode.b": True}},
+        "22": {"class_type": "StudioLegacy", "inputs": {"enabled": ""}},
+    }
+    written = _bundled_workflow(comfy, workflow)
+    assert written["20"]["inputs"] == {"mode": "a", "mode.a": 0.5, "mode.b": "x", "enabled": False}
+    assert written["21"]["inputs"] == {"mode": "b", "mode.b": 1.0}
+    assert written["22"]["inputs"] == {"enabled": False}
+    assert calls == [workflow["20"]["inputs"], workflow["21"]["inputs"]]
+
+
+def test_issue10_a_node_whose_inputs_cant_be_read_keeps_its_values(comfy, monkeypatch, caplog):
+    class Broken:
+        @classmethod
+        def INPUT_TYPES(cls):
+            raise RuntimeError("its models folder is missing")
+
+    _node_definitions(monkeypatch, {**DEFINITIONS, "Broken": Broken})
+    workflow = {
+        **copy.deepcopy(WORKFLOW),
+        "20": {"class_type": "Broken", "inputs": {"enabled": 0}},
+        "21": {"class_type": "Broken", "inputs": {"enabled": ""}},
+        "40": {
+            "class_type": "ADE_AnimateDiffSamplingSettings",
+            "inputs": {"batch_offset": 0, "noise_type": "FreeNoise", "adapt_denoise_steps": 0},
+        },
+    }
+    with caplog.at_level("WARNING", logger=comfy.routes.logger.name):
+        written = _bundled_workflow(comfy, workflow)
+    assert written["20"]["inputs"] == {"enabled": 0}
+    assert written["21"]["inputs"] == {"enabled": ""}
+    assert written["40"]["inputs"]["adapt_denoise_steps"] is False
+    # Once for the node type.
+    assert caplog.text.count("couldn't read the inputs of Broken, so the job runs its values") == 1
+
+
+def test_issue10_v3_nodes_are_read_as_declared_when_comfyui_moved_their_dynamic_inputs(
+    comfy, monkeypatch
+):
+    """
+    Without get_finalized_class_inputs, a V3 node's INPUT_TYPES() still has its other inputs, so
+    their values are read as ComfyUI reads them, as are other nodes'.
+    """
+    base = _comfy_api(monkeypatch, None)
+    _node_definitions(
+        monkeypatch,
+        {
+            **DEFINITIONS,
+            "StudioV3": type(
+                "StudioV3",
+                (base,),
+                {"INPUT_TYPES": classmethod(lambda cls: {"required": {"enabled": ("BOOLEAN",)}})},
+            ),
+        },
+    )
+    workflow = {
+        **copy.deepcopy(WORKFLOW),
+        "20": {"class_type": "StudioV3", "inputs": {"enabled": 0}},
+        "40": {
+            "class_type": "ADE_AnimateDiffSamplingSettings",
+            "inputs": {"batch_offset": 0, "noise_type": "FreeNoise", "adapt_denoise_steps": ""},
+        },
+    }
+    written = _bundled_workflow(comfy, workflow)
+    assert written["20"]["inputs"]["enabled"] is False
+    assert written["40"]["inputs"]["adapt_denoise_steps"] is False
+
+
+def test_issue10_each_node_types_definition_is_read_once_for_a_workflow(comfy, monkeypatch):
+    """
+    Some packs' INPUT_TYPES() list folders, such as Video Combine's formats, so each node type's
+    is read once for a workflow. A V3 node still gets the dynamic inputs of its own inputs.
+    """
+    read: list[str] = []
+    finalized: list[dict] = []
+
+    def finalize(definition, inputs, include_hidden=False):
+        finalized.append(dict(inputs))
+        return definition, None, {}
+
+    base = _comfy_api(monkeypatch, finalize)
+
+    def node_type(name: str, definition: dict, *bases: type) -> type:
+        def input_types(cls):
+            read.append(name)
+            return definition
+
+        return type(name, bases, {"INPUT_TYPES": classmethod(input_types)})
+
+    flag = {"required": {"enabled": ("BOOLEAN",)}}
+    _node_definitions(
+        monkeypatch,
+        {"StudioV1": node_type("StudioV1", flag), "StudioV3": node_type("StudioV3", flag, base)},
+    )
+    workflow = {
+        "1": {"class_type": "StudioV1", "inputs": {"enabled": 0}},
+        "2": {"class_type": "StudioV1", "inputs": {"enabled": 1}},
+        "3": {"class_type": "StudioV3", "inputs": {"enabled": ""}},
+        "4": {"class_type": "StudioV3", "inputs": {"enabled": "on"}},
+        "5": {"class_type": "Elsewhere", "inputs": {"enabled": 0}},
+    }
+    checked = check_prompt(workflow, comfy.routes._comfyui_input_types())
+    # As JSON, since 0 == False.
+    enabled = [checked.workflow[key]["inputs"]["enabled"] for key in "12345"]
+    assert json.dumps(enabled) == "[false, true, false, true, 0]"
+    assert read == ["StudioV1", "StudioV3"]
+    assert finalized == [workflow["3"]["inputs"], workflow["4"]["inputs"]]
+    # The next workflow reads them again, so a pack's changed folders count.
+    check_prompt(workflow, comfy.routes._comfyui_input_types())
+    assert read == ["StudioV1", "StudioV3"] * 2
+
+
+def test_issue10_a_node_type_whose_definition_raises_is_read_once(comfy, monkeypatch, caplog):
+    read = []
+
+    class Broken:
+        @classmethod
+        def INPUT_TYPES(cls):
+            read.append("Broken")
+            raise RuntimeError("its models folder is missing")
+
+    _node_definitions(monkeypatch, {"Broken": Broken, **DEFINITIONS})
+    workflow = {
+        "1": {"class_type": "Broken", "inputs": {"enabled": 0}},
+        "2": {"class_type": "Broken", "inputs": {"enabled": ""}},
+        "3": {"class_type": "KSampler", "inputs": {"seed": "5"}},
+    }
+    with caplog.at_level("WARNING", logger=comfy.routes.logger.name):
+        checked = check_prompt(workflow, comfy.routes._comfyui_input_types())
+    assert read == ["Broken"]
+    assert checked.workflow["1"] == workflow["1"] and checked.workflow["2"] == workflow["2"]
+    assert checked.workflow["3"]["inputs"] == {"seed": 5}
+    assert caplog.text.count("couldn't read the inputs of Broken") == 1
+
+
+class _VideoCombine:
+    """VideoHelperSuite's Video Combine, which declares save_output a BOOLEAN."""
+
+    OUTPUT_NODE = True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "filename_prefix": ("STRING", {"default": "AnimateDiff"}),
+                "save_output": ("BOOLEAN", {"default": True}),
+            }
+        }
+
+
+@pytest.mark.parametrize("save_output, warns", [(0, True), ("", True), (1, False), ("x", False)])
+def test_issue10_the_plan_warns_when_save_output_is_off_as_comfyui_reads_it(
+    comfy, monkeypatch, save_output, warns
+):
+    """
+    ComfyUI reads 0 or "" for save_output as off, so Video Combine saves into the temp folder and
+    the job fails once it renders. The warning reads the values as the job runs them.
+    """
+    # The checkpoint loader is known, so it's known not to save.
+    loader = {"required": {"ckpt_name": (["m.safetensors"],)}}
+    _node_definitions(
+        monkeypatch,
+        {**DEFINITIONS, "CheckpointLoaderSimple": loader, "VHS_VideoCombine": _VideoCombine},
+    )
+    combine = _video_combine(True)
+    combine["inputs"]["save_output"] = save_output
+    workflow = _rendered(n9=combine)
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    others = [w for w in plan["warnings"] if "m.safetensors" not in w]
+    off = NOTHING_SAVED.format(
+        "Video Combine #9 (save_output is off)", _TURN_ON.format("Video Combine #9")
+    )
+    assert others == ([off] if warns else [])
+    assert _bundled_workflow(comfy, workflow)["9"]["inputs"]["save_output"] is (not warns)
 
 
 @pytest.mark.parametrize("system", ["win32", "linux", "darwin"])
