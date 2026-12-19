@@ -67,6 +67,7 @@ from .submit import (
     template_defines_parameter,
     template_host_requirements,
     validate_api_workflow,
+    with_forward_slash_model_names,
     workflow_models,
     write_private_text,
 )
@@ -1343,7 +1344,8 @@ async def _build_bundle(
     defined = {parameter.get("name") for parameter in definitions if isinstance(parameter, dict)}
     bundle_dir, workflow_path = create_job_bundle(
         template,
-        tasks.workflow,
+        # On Windows, with its model names written with /, as the workers list them.
+        with_forward_slash_model_names(tasks.workflow),
         _workflow_name(body),
         _submissions_dir(),
         requirements=requirements,

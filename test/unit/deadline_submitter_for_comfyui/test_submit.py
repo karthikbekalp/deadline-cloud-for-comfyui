@@ -1,8 +1,10 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+import copy
 import json
 import os
 import re
 import stat
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -315,6 +317,113 @@ def test_workflow_models():
         "sdxl.safetensors",
         "styles/Ink.SAFETENSORS",
     ]
+
+
+# Model names as ComfyUI on Windows lists them, with \ between the subfolders.
+WINDOWS_MODEL_NAMES: dict[str, Any] = {
+    "4": {
+        "class_type": "CheckpointLoaderSimple",
+        "inputs": {"ckpt_name": "SD1.5\\3d\\disney.safetensors"},
+    },
+    # rgthree's Power Lora Loader holds each LoRA in a dict.
+    "5": {
+        "class_type": "Power Lora Loader (rgthree)",
+        "inputs": {
+            "lora_1": {"on": True, "lora": "krea2\\Ink.SAFETENSORS", "strength": 1},
+            "model": ["4", 0],
+        },
+    },
+    # Not on this machine: the workers can have it on their own storage.
+    "6": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": "gone\\flux\\q4.gguf"}},
+    "7": {"class_type": "StudioLoraStack", "inputs": {"loras": [["styles\\a.pt", 0.5]]}},
+    # Spaces and parentheses are common in model file names.
+    "8": {
+        "class_type": "StudioLoraPair",
+        "inputs": {
+            "lora_a": "SD1.5\\Disney Pixar Cartoon type A.safetensors",
+            "lora_b": "styles\\model (1).safetensors",
+        },
+    },
+}
+
+
+def test_windows_model_names_are_written_with_forward_slashes():
+    """
+    ComfyUI on Windows lists SD1.5\\3d\\x.safetensors, and a Linux worker
+    SD1.5/3d/x.safetensors.
+    """
+    written = submit.with_forward_slash_model_names(WINDOWS_MODEL_NAMES, "win32")
+    assert written == {
+        "4": {
+            "class_type": "CheckpointLoaderSimple",
+            "inputs": {"ckpt_name": "SD1.5/3d/disney.safetensors"},
+        },
+        "5": {
+            "class_type": "Power Lora Loader (rgthree)",
+            "inputs": {
+                "lora_1": {"on": True, "lora": "krea2/Ink.SAFETENSORS", "strength": 1},
+                "model": ["4", 0],
+            },
+        },
+        "6": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": "gone/flux/q4.gguf"}},
+        "7": {"class_type": "StudioLoraStack", "inputs": {"loras": [["styles/a.pt", 0.5]]}},
+        "8": {
+            "class_type": "StudioLoraPair",
+            "inputs": {
+                "lora_a": "SD1.5/Disney Pixar Cartoon type A.safetensors",
+                "lora_b": "styles/model (1).safetensors",
+            },
+        },
+    }
+    # The request's workflow itself is left as it was.
+    assert WINDOWS_MODEL_NAMES["4"]["inputs"]["ckpt_name"] == "SD1.5\\3d\\disney.safetensors"
+    assert WINDOWS_MODEL_NAMES["5"]["inputs"]["lora_1"]["lora"] == "krea2\\Ink.SAFETENSORS"
+
+
+def test_model_names_follow_this_machines_platform_by_default():
+    """The Windows CI legs check the default that routes.py uses."""
+    written = submit.with_forward_slash_model_names(WINDOWS_MODEL_NAMES)
+    assert written["4"]["inputs"]["ckpt_name"] == (
+        "SD1.5/3d/disney.safetensors"
+        if sys.platform == "win32"
+        else "SD1.5\\3d\\disney.safetensors"
+    )
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_model_names_are_left_as_they_are_on_linux_and_macos(platform):
+    """On Linux and macOS, \\ can be part of a file name."""
+    original = copy.deepcopy(WINDOWS_MODEL_NAMES)
+    assert submit.with_forward_slash_model_names(WINDOWS_MODEL_NAMES, platform) == original
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "renders\\shot",
+        "photos\\fox.png",
+        # ComfyUI's escaped parentheses in a prompt.
+        "a \\(red\\) fox",
+        # Prompts that end with a model extension: with escaped parentheses, an embedding, or more
+        # than one line, such as a Text Values list.
+        "masterpiece, \\(best quality\\), embedding:easynegative.safetensors",
+        "a \\(fox\\) by styles\\ink.safetensors",
+        "Embedding:SD1.5\\easynegative.safetensors",
+        "a fox, styles\\ink.safetensors\nSD1.5\\b.safetensors",
+        "SD1.5\\a.safetensors\r\nSD1.5\\b.safetensors",
+        # Absolute paths, which ComfyUI never lists as a model name.
+        "C:\\models\\checkpoints\\x.safetensors",
+        "d:/models\\x.safetensors",
+        "\\\\server\\models\\x.safetensors",
+        "\\models\\x.safetensors",
+    ],
+)
+def test_other_values_are_left_as_they_are_on_windows(value):
+    workflow = {
+        "1": {"class_type": "StudioNode", "inputs": {"value": value, "nested": {"value": value}}}
+    }
+    original = copy.deepcopy(workflow)
+    assert submit.with_forward_slash_model_names(workflow, "win32") == original
 
 
 KJ_API = {

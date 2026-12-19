@@ -1993,6 +1993,53 @@ def test_jobs_attaches_local_models_through_mapped_original_roots(comfy, monkeyp
     assert sent.get("ModelDirectory", "") == ""
 
 
+@pytest.mark.parametrize("system", ["win32", "linux", "darwin"])
+def test_bundles_name_windows_models_as_the_workers_list_them(comfy, monkeypatch, system):
+    """
+    ComfyUI on Windows lists a model in a subfolder as SD1.5\\3d\\x.safetensors, and the Linux
+    workers as SD1.5/3d/x.safetensors. On Linux and macOS, \\ can be part of a file name.
+    """
+    monkeypatch.setattr(
+        comfy.routes,
+        "with_forward_slash_model_names",
+        lambda workflow: submit.with_forward_slash_model_names(workflow, system),
+    )
+    checkpoint = _local_checkpoint(comfy, "SD1.5/3d/disney.safetensors")
+    workflow: dict[str, Any] = {
+        **WORKFLOW,
+        "4": {
+            "class_type": "CheckpointLoaderSimple",
+            "inputs": {"ckpt_name": "SD1.5\\3d\\disney.safetensors"},
+        },
+        "5": {
+            "class_type": "Power Lora Loader (rgthree)",
+            "inputs": {"lora_1": {"on": True, "lora": "styles\\ink.safetensors", "strength": 1}},
+        },
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "a \\(red\\) fox"}},
+        "7": {
+            "class_type": "CheckpointLoaderSimple",
+            "inputs": {"ckpt_name": "C:\\models\\x.safetensors"},
+        },
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "renders\\shot"}},
+    }
+    expected = {key: copy.deepcopy(node["inputs"]) for key, node in workflow.items()}
+    if system == "win32":
+        expected["4"]["ckpt_name"] = "SD1.5/3d/disney.safetensors"
+        expected["5"]["lora_1"]["lora"] = "styles/ink.safetensors"
+    status, response = run(call(comfy, "/deadline/bundle", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, response
+    bundle = Path(response["job_bundle"])
+    written = json.loads((bundle / "fox_api.json").read_text())
+    assert {key: node["inputs"] for key, node in written.items()} == expected
+    # The model is attached from the same file either way, and its folder type's root is the one
+    # that the worker finds SD1.5/3d/disney.safetensors in.
+    references = yaml.safe_load((bundle / "asset_references.yaml").read_text())
+    assert references["assetReferences"]["inputs"]["filenames"] == [str(checkpoint)]
+    saved = yaml.safe_load((bundle / "parameter_values.yaml").read_text())["parameterValues"]
+    values = {item["name"]: item["value"] for item in saved}
+    assert values["ComfyModelRoot0"] == str(checkpoint.parents[2])
+
+
 def test_old_templates_still_stage_models_in_the_bundle(comfy, monkeypatch):
     _use_legacy_model_template(comfy, monkeypatch)
     fake_tools(monkeypatch, comfy.tmp_path)

@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from openjd.model import StepParameterSpaceIterator, create_job, decode_job_template
 
-from deadline.comfyui_submitter import tasks
+from deadline.comfyui_submitter import submit, tasks
 from deadline.comfyui_submitter.submit import SubmitError
 
 # The smallest job template the submitter adds task parameters to: its task script has the line
@@ -454,6 +454,50 @@ def test_text_values_are_numbered_by_line():
         )
     )
     assert definitions(plan) == [{"name": "text", "type": "INT", "range": [1, 2, 3]}]
+
+
+def _loader(ckpt_name: list) -> dict:
+    return {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt_name}}
+
+
+def _task_items(node: dict) -> list:
+    """The items the task script picks each task's value from."""
+    if node["class_type"] == "CreateList":
+        return list(node["inputs"].values())
+    return node["_meta"][tasks.ITEMS_META]
+
+
+# Model names as ComfyUI on Windows lists them.
+WINDOWS_MODELS = ("SD1.5\\a.safetensors", "SD1.5\\b.safetensors")
+
+
+@pytest.mark.parametrize(
+    "lists",
+    [
+        {"n5": text_values(*WINDOWS_MODELS), "n1": _loader(["5", 0])},
+        {"n5": text_values(*WINDOWS_MODELS), "n7": combine(a=["5", 0]), "n1": _loader(["7", 0])},
+        {"n5": create_list(*WINDOWS_MODELS), "n1": _loader(["5", 0])},
+    ],
+    ids=["Text Values", "through Combine Values", "Create List"],
+)
+def test_windows_model_names_that_run_as_tasks_are_written_with_forward_slashes(lists):
+    """
+    The task script makes each task's Create List from the list's items, so on Windows they're
+    written as the workers list the models too. The values it matches to the task stay the same.
+    """
+    plan = tasks.plan_tasks(workflow(**lists, n3=sampler(), n9=save(["3", 0])))
+    assert job_tasks(plan) == [{"ckpt_name": "1"}, {"ckpt_name": "2"}]
+    planned = copy.deepcopy(plan.workflow)
+    written = submit.with_forward_slash_model_names(plan.workflow, "win32")
+    assert _task_items(written["5"]) == ["SD1.5/a.safetensors", "SD1.5/b.safetensors"]
+    meta, planned_meta = written["5"]["_meta"], planned["5"]["_meta"]
+    assert {key: meta[key] for key in meta if key != tasks.ITEMS_META} == {
+        key: planned_meta[key] for key in planned_meta if key != tasks.ITEMS_META
+    }
+    # The plan itself is left as it was, and Linux and macOS keep the names.
+    assert plan.workflow == planned
+    assert _task_items(planned["5"]) == list(WINDOWS_MODELS)
+    assert submit.with_forward_slash_model_names(plan.workflow, "linux") == planned
 
 
 def _images(folder: Path, *names: str) -> None:

@@ -55,7 +55,9 @@ to that folder.
 The submitter finds each model file the workflow loads in ComfyUI's model folders, the way ComfyUI
 would, and places it in the job bundle in that model's folder (`checkpoints/`, `loras/` and so on),
 under the job's [`ModelDirectory`](job-reference.md#job-parameters). On the worker, ComfyUI loads
-each model by the name already in the workflow.
+each model by the name already in the workflow. On Windows, where ComfyUI names a model in a
+subfolder with `\`, such as `SD1.5\model.safetensors`, the job's copy of the workflow names it with
+`/`, as the workers do: `SD1.5/model.safetensors`. Your saved workflow isn't changed.
 
 A model that isn't in ComfyUI's model folders on this machine isn't attached, and the job fails
 unless the workers already have it. Workers can have models on shared storage through a

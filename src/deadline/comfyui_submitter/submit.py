@@ -31,6 +31,9 @@ JOB_TEMPLATE = Path(__file__).parent / "comfy_cli_job_template.yaml"
 DEFAULT_WORKFLOW_NAME = "ComfyUI workflow"
 # ComfyUI's supported_pt_extensions, plus .gguf for the GGUF loader nodes.
 MODEL_EXTENSIONS = (".ckpt", ".pt", ".pt2", ".bin", ".pth", ".safetensors", ".pkl", ".sft", ".gguf")
+# An absolute path on any system: one that starts with a separator, including a UNC or Windows
+# device path, which starts with two, or with a drive, such as C:\.
+_ABSOLUTE_PATH = re.compile(r"[\\/]|[A-Za-z]:[\\/]")
 
 # The oldest CLI the submitter supports. Older libraries don't read BOOL job parameters, and
 # before 0.61.0 they fail with a TypeError when the service returns new fields in a queue's job
@@ -666,6 +669,67 @@ def workflow_models(api_workflow: dict[str, Any]) -> list[str]:
         if isinstance(value, str) and value.lower().endswith(MODEL_EXTENSIONS)
     }
     return sorted(models)
+
+
+# What makes a string a prompt rather than one model's name: more than one line, an embedding,
+# which a prompt names as embedding:name.safetensors, or the \( and \) that escape a prompt's
+# parentheses.
+_PROMPT = re.compile(r"[\r\n]|embedding:|\\[()]", re.IGNORECASE)
+# tasks.ITEMS_META: the items of a list that the task script splits, from which it makes each
+# task's Create List. tasks.py imports this module, so it's named here.
+_ITEMS_META = "deadline_items"
+
+
+def _with_forward_slashes(value: Any) -> Any:
+    """value with each model name in it written with /, as with_forward_slash_model_names does."""
+    if isinstance(value, str):
+        if (
+            "\\" in value
+            and value.lower().endswith(MODEL_EXTENSIONS)
+            and not _ABSOLUTE_PATH.match(value)
+            and not _PROMPT.search(value)
+        ):
+            return value.replace("\\", "/")
+        return value
+    if isinstance(value, dict):
+        return {key: _with_forward_slashes(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_with_forward_slashes(item) for item in value]
+    return value
+
+
+def _node_with_forward_slashes(node: Any) -> Any:
+    """A copy of the node, with the model names in its inputs and task items written with /."""
+    if not isinstance(node, dict):
+        return node
+    node = dict(node)
+    if isinstance(node.get("inputs"), dict):
+        node["inputs"] = _with_forward_slashes(node["inputs"])
+    meta = node.get("_meta")
+    # The task script matches the task's value to the other deadline_* lists, so only the items
+    # change.
+    if isinstance(meta, dict) and isinstance(meta.get(_ITEMS_META), list):
+        node["_meta"] = {**meta, _ITEMS_META: _with_forward_slashes(meta[_ITEMS_META])}
+    return node
+
+
+def with_forward_slash_model_names(
+    api_workflow: dict[str, Any], platform: str = sys.platform
+) -> dict[str, Any]:
+    """
+    The API workflow to write into the job bundle. ComfyUI on Windows lists a model in a subfolder
+    as SD1.5\\3d\\x.safetensors, but the workers, which run Linux, list it as
+    SD1.5/3d/x.safetensors and refuse the Windows name. So on Windows, each model name is written
+    with /: every string input, every string in an input's dicts and lists, such as rgthree
+    Power Lora Loader's {"lora": ...}, and every item of a list that runs as tasks, that ends with
+    a model extension, has a \\, isn't an absolute path and isn't a prompt. That includes models
+    this machine doesn't have, which the workers can have on their own storage. On Linux and
+    macOS, \\ can be part of a file name, so the workflow is left as it is. api_workflow itself is
+    never changed.
+    """
+    if platform != "win32":
+        return api_workflow
+    return {key: _node_with_forward_slashes(node) for key, node in api_workflow.items()}
 
 
 def _workflow_nodes(value: Any):

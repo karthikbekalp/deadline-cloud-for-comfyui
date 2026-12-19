@@ -24,6 +24,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Self
 
 from .submit import (
+    _ABSOLUTE_PATH,
     MODEL_EXTENSIONS,
     leads_inside,
     list_input_folders,
@@ -55,9 +56,6 @@ MEDIA_EXTENSIONS = frozenset(
 # A value can name its directory with a suffix: "example.png [input]".
 _ANNOTATED = re.compile(r"(?P<name>.+) \[(?P<directory>input|output|temp)\]")
 _MAX_VALUE_LENGTH = 1024
-# An absolute path on any system: one that starts with a separator, including a UNC or Windows
-# device path, which starts with two, or with a drive, such as C:\.
-_ABSOLUTE_PATH = re.compile(r"[\\/]|[A-Za-z]:[\\/]")
 # A path that's clearly a path on its own: one on a drive, a UNC or device path, or one in the
 # home folder.
 _PATH_START = re.compile(r"(?:[A-Za-z]:|~)[\\/]|[\\/]{2}")
