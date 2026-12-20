@@ -111,6 +111,17 @@ folder. The SAM2 loader offers `sam2_hiera_small.safetensors` and 7 others, and 
 `models/sam2`, which isn't one of ComfyUI's model folders. The job doesn't attach such a model, and
 on the worker the pack downloads it, which needs internet access there.
 
+Other packs download models that no node input names. AdvancedLivePortrait, for example, downloads
+its models from Hugging Face into `models/liveportrait` while its nodes run. The workflow doesn't
+name these models, so they aren't attached and get no warning, and the pack downloads them on the
+worker too.
+
+On the worker, ComfyUI's `models` folder is a folder in the session, which the worker deletes when
+the session ends. So a pack that downloads into it, such as AdvancedLivePortrait or the SAM2
+loader, downloads its models again in each session, unless `--models-directory` moves that folder,
+or `ExtraModelPathsConfig` registers a folder that the pack looks in, as AdvancedLivePortrait does
+for `liveportrait`. That adds the download time to each session.
+
 The submitter can't tell whether a node downloads a model. It doesn't warn about one that the
 workflow names only as one of a node's own choices, when neither of these has it:
 

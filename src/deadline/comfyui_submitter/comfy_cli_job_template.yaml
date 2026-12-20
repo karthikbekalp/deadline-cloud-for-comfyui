@@ -286,7 +286,9 @@ jobEnvironments:
         fi
 
         # Keep ComfyUI's data out of the shared conda environment: use a base directory
-        # in the session. ComfyUI 0.38.0 fails to start on one without custom_nodes/.
+        # in the session. ComfyUI 0.38.0 fails to start on one without custom_nodes/. Its models/,
+        # which ComfyUI doesn't make either, is where packs such as AdvancedLivePortrait make a
+        # folder, with os.mkdir, for the models they download.
         BASE_DIR="$COMFYUI_SESSION_DIR/comfyui"
 
         # Path mapping turns InputDir into the folder where the job's input files were attached.
@@ -299,8 +301,8 @@ jobEnvironments:
         if [ -z "$INPUT_DIR" ] || [ ! -d "$INPUT_DIR" ]; then
             INPUT_DIR="$SESSION_INPUT_DIR"
         fi
-        mkdir -p -- "$BASE_DIR/custom_nodes" "$COMFYUI_OUTPUT_DIR" "$SESSION_INPUT_DIR" \
-            2>&1 | diagnostics
+        mkdir -p -- "$BASE_DIR/custom_nodes" "$BASE_DIR/models" "$COMFYUI_OUTPUT_DIR" \
+            "$SESSION_INPUT_DIR" 2>&1 | diagnostics
         # $3 is a custom node that stops ComfyUI when its prompt worker, which runs workflows, stops,
         # so a task fails at once rather than wait for the Workflow Timeout. ComfyUI loads the base
         # directory's custom_nodes before the packs' folders. A custom template whose onEnter

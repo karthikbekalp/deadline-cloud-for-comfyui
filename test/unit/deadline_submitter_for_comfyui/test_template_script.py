@@ -33,6 +33,7 @@ from deadline.comfyui_submitter import submit, tasks
 
 from .test_prompt_worker_watch import (
     COMFYUI_MAIN,
+    DOWNLOADED,
     NO_ONNXRUNTIME,
     PACKS,
     STOPPED,
@@ -255,7 +256,8 @@ def task_command(
         elif {mode!r} == "server":
             # comfy run --wait with test_prompt_worker_watch.py's stand-in ComfyUI: it sends the
             # prompt, and waits for its result for at most --timeout seconds without a word. When
-            # ComfyUI closes the connection first, it fails as comfy-cli 1.32 does.
+            # a node fails, or ComfyUI closes the connection first, it fails as comfy-cli 1.32
+            # does.
             import socket
             answer = b""
             try:
@@ -273,6 +275,11 @@ def task_command(
                 sys.exit(1)
             except ConnectionResetError:
                 pass
+            if answer == b"error\\n":
+                emit({{"type": "envelope", "ok": False, "error": {{
+                    "code": "execution_error", "message": "Deadline test: a node failed",
+                }}}})
+                sys.exit(1)
             if answer != b"executed\\n":
                 emit({{"type": "envelope", "ok": False, "error": {{
                     "code": "ws_disconnected",
@@ -3390,3 +3397,55 @@ def test_issue24_exit_fails_when_comfy_stop_fails_after_comfyui_closes_its_port(
         f"comfy: Failed to stop pid 4242 on port {port}.",
     ]
     assert log.exists()
+
+
+def test_issue11_enter_makes_comfyuis_models_folder_in_the_session(tmp_path):
+    """ComfyUI's models folder is its base directory's models (folder_paths.py:23), which ComfyUI
+    doesn't make. The base directory is in the session's folder, which the worker deletes."""
+    result, args = run_enter(tmp_path, OutputDir=str(tmp_path / "out"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    base = Path(args[args.index("--base-directory") + 1])
+    assert base.parent == tmp_path
+    assert (base / "models").is_dir()
+    # Only the folder. ComfyUI's model folders in it stay missing, as in any new base directory,
+    # and no pack's folder is made for it, so the next test shows that a pack can make its own.
+    assert list((base / "models").iterdir()) == []
+
+
+def test_issue11_a_node_makes_a_folder_in_comfyuis_models_folder(tmp_path):
+    """
+    AdvancedLivePortrait's nodes make models/liveportrait with os.mkdir, without its parents, and
+    download their models into it. The stand-in ComfyUI's node does the same, in the base
+    directory that the Enter script launched it with.
+    """
+    try:
+        entered, _ = run_enter(tmp_path, OutputDir=str(tmp_path / "out"), comfyui="models")
+        assert entered.returncode == 0, entered.stdout + entered.stderr
+        code, output, _ = run_task(
+            tmp_path, _prompt("fox"), mode="server", port=comfyui_port(entered)
+        )
+    finally:
+        stop_comfyui(tmp_path)
+    assert code == 0, output
+    assert "comfyui: Prompt executed in 0.01 seconds" in output, output
+    assert (tmp_path / "comfyui" / "models" / "liveportrait" / DOWNLOADED).is_file()
+
+
+def test_issue11_a_node_that_fails_fails_the_task_with_comfy_runs_execution_error(tmp_path):
+    """Without the models folder, the previous test's node raises FileNotFoundError, which ComfyUI
+    catches: the prompt fails, ComfyUI runs on, and comfy run fails with execution_error."""
+    try:
+        entered, _ = run_enter(tmp_path, OutputDir=str(tmp_path / "out"), comfyui="error")
+        assert entered.returncode == 0, entered.stdout + entered.stderr
+        port = comfyui_port(entered)
+        code, output, _ = run_task(tmp_path, _prompt("fox"), mode="server", port=port)
+        still_serving = serving(port)
+    finally:
+        stop_comfyui(tmp_path)
+    assert code == 1, output
+    assert "comfy run failed: execution_error" in output, output
+    assert "comfyui: !!! Exception during processing !!! Deadline test: a node's error" in output
+    assert "ws_disconnected" not in output, output
+    assert STOPPED not in output, output
+    assert still_serving
+    assert_bounded_diagnostics(output, failures=1)

@@ -38,6 +38,8 @@ NO_PROMPT_WORKER = (
     "[Deadline Cloud] ComfyUI's main module has no prompt_worker function, so a task whose "
     "workflow stops ComfyUI's prompt worker waits until the Workflow Timeout."
 )
+# The file that the stand-in's "models" node writes where AdvancedLivePortrait downloads a model.
+DOWNLOADED = "deadline_test_model.safetensors"
 
 
 def watch_source() -> str | None:
@@ -110,6 +112,16 @@ COMFYUI_MAIN = textwrap.dedent(f'''\
             sys.exit({LONG_EXIT!r})
         if NODE == "error":
             raise ValueError("Deadline test: a node's error")
+        if NODE == "models":
+            # As AdvancedLivePortrait does before it downloads its models (nodes.py:58-62,
+            # :194-196): a folder in ComfyUI's models folder, made with os.mkdir, without its
+            # parents. That's the base directory's models (folder_paths.py:23), and the first
+            # custom node folder is the base directory's custom_nodes (:45).
+            folder = os.path.join(os.path.dirname(FOLDERS[0]), "models", "liveportrait")
+            if not os.path.exists(folder):
+                os.mkdir(folder)
+            with open(os.path.join(folder, {DOWNLOADED!r}), "w") as f:
+                f.write("Deadline test: not a model")
         return extra_data
 
 
