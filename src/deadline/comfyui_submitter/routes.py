@@ -36,13 +36,17 @@ from .get_local_assets import (
     MAX_EMBEDDING_FOLDERS,
     LocalAssets,
     LocalEmbedding,
+    PackModels,
     embedding_files_label,
     embedding_label,
     find_workflow_local_embeddings,
     find_workflow_local_models,
     get_local_assets,
+    input_file_models,
+    listing_folders,
     model_name,
     node_pack_size,
+    pack_provided_models,
     stage_local_models,
     stage_local_node_packs,
     workflow_file_inputs,
@@ -189,6 +193,13 @@ class _Prepared:
     attaches_models: bool = True
     found_models: set[str] = field(default_factory=set)
     removed_models: set[str] = field(default_factory=set)
+    # The models the workflow names only in inputs that the job attaches as input files, as
+    # input_file_models finds them, which get no model warning. And those it names only as its
+    # nodes' own choices, which no model folder has, as pack_provided_models finds them: the
+    # ones the packs provide get no warning, and the ones in another folder that the node lists
+    # get one that names the folder.
+    input_models: set[str] = field(default_factory=set)
+    pack_models: PackModels = field(default_factory=PackModels)
     # The textual-inversion embeddings the prompts name, by the name the panel shows, with this
     # machine's files for each, which local_models has too.
     embeddings: dict[str, LocalEmbedding] = field(default_factory=dict)
@@ -780,6 +791,9 @@ def _prepare(
         for key, path in embedding.files.items():
             prepared.local_models.setdefault(key, path)
             prepared.model_directories.setdefault(key, EMBEDDINGS)
+    prepared.input_models, prepared.pack_models = _models_outside_model_folders(
+        workflow, prepared.found_models
+    )
     prepared.model_warnings = _model_warnings(workflow, prepared.local_models, prepared)
     prepared.warnings.extend(prepared.model_warnings)
     # A template without Custom Nodes Directory can't load attached packs on the worker.
@@ -910,10 +924,20 @@ def _model_warnings(
     """
     Warnings for loaded models and named embeddings that aren't attached, one for each reason.
     attached is by model ID. Only a model with no file on this machine gets the advice to put it
-    in the models folder.
+    in the models folder. A model that the job attaches as an input file gets none. Nor does one
+    that the workflow names only as a node's own choice, which no folder the node could list
+    has, such as DWPose Estimator's: the submitter takes it that the pack provides it, such as by
+    downloading it on the worker. One that's in a folder in the models folder that the node lists,
+    which isn't a model folder, gets a warning that names the folder.
     """
     names = {model_name(key) for key in attached}
-    unattached = [name for name in workflow_models(workflow) if name not in names]
+    unattached = [
+        name
+        for name in workflow_models(workflow)
+        if name not in names
+        and name not in prepared.input_models
+        and name not in prepared.pack_models.provided
+    ]
     embeddings = _embedding_warnings(attached, prepared)
     if not unattached:
         return embeddings
@@ -927,6 +951,11 @@ def _model_warnings(
             *embeddings,
         ]
     missing = [name for name in unattached if name not in prepared.found_models]
+    unregistered: dict[Path, list[str]] = {}
+    for name in missing:
+        if (folder := prepared.pack_models.unregistered.get(name)) is not None:
+            unregistered.setdefault(folder, []).append(name)
+    missing = [name for name in missing if name not in prepared.pack_models.unregistered]
     removed = [name for name in unattached if name in prepared.removed_models]
     failed = [
         name
@@ -939,6 +968,11 @@ def _model_warnings(
             f"{', '.join(missing)} won't be attached. Put it in this machine's ComfyUI models "
             "folder so that the job attaches it. Otherwise, the job fails unless the workers "
             "already have it."
+        )
+    for folder, listed in sorted(unregistered.items()):
+        warnings.append(
+            f"{', '.join(listed)} won't be attached, since it's in {_folder_label(folder)}, which "
+            f"isn't one of ComfyUI's model folders. {fails}"
         )
     if removed:
         warnings.append(
@@ -1088,6 +1122,43 @@ def _local_model_paths(
         return {}, {}
 
 
+def _models_outside_model_folders(
+    workflow: dict[str, Any], found: set[str]
+) -> tuple[set[str], PackModels]:
+    """
+    The models that the job attaches as input files, as input_file_models finds them, and those
+    that the workflow names only as its nodes' own choices, which no model folder on this
+    machine has, as pack_provided_models finds them, whether or not the job template can attach
+    models. found is the models this machine has a file for in a model folder, which are
+    neither. A failed lookup finds none, so each model gets its warning.
+    """
+    if set(workflow_models(workflow)) <= found:
+        return set(), PackModels()
+    try:
+        file_inputs = _file_inputs(workflow)
+        folders = folder_paths.folder_names_and_paths
+        inputs = input_file_models(
+            workflow,
+            file_inputs,
+            input_dir=folder_paths.get_input_directory(),
+            output_dir=folder_paths.get_output_directory(),
+            temp_dir=folder_paths.get_temp_directory(),
+            model_folders=folders,
+        )
+        if not file_inputs:
+            return inputs, PackModels()
+        listed = listing_folders(getattr(folder_paths, "models_dir", None), folders)
+        return inputs, pack_provided_models(workflow, file_inputs, folders, listed)
+    except Exception:
+        logger.exception("Couldn't find which models aren't in a model folder")
+        return set(), PackModels()
+
+
+def _folder_label(folder: Path) -> str:
+    """How a warning names a folder in the models folder that a node lists models from."""
+    return f"{folder.parent.name}/{folder.name}"
+
+
 def _local_embeddings(workflow: dict[str, Any], attaches_models: bool) -> dict[str, LocalEmbedding]:
     """
     The embeddings the workflow's prompts name, with this machine's files for each when the job
@@ -1122,7 +1193,8 @@ def _file_inputs(workflow: dict[str, Any]) -> dict[str, frozenset[str]] | None:
 def _local_assets(workflow: dict[str, Any]) -> LocalAssets:
     """
     The input files the workflow's file inputs and folder loaders load, inside ComfyUI's input,
-    output and temp folders. A folder loader's folder is attached as the files in it.
+    output and temp folders. A folder loader's folder is attached as the files in it. A copy of
+    a model that its node loads from a model folder isn't.
     """
     return get_local_assets(
         workflow,
@@ -1130,6 +1202,7 @@ def _local_assets(workflow: dict[str, Any]) -> LocalAssets:
         output_dir=folder_paths.get_output_directory(),
         temp_dir=folder_paths.get_temp_directory(),
         file_inputs=_file_inputs(workflow),
+        model_folders=getattr(folder_paths, "folder_names_and_paths", None),
     )
 
 

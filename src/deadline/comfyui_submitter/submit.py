@@ -31,8 +31,14 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[3] / CONFIG_FILE_NAME
 
 JOB_TEMPLATE = Path(__file__).parent / "comfy_cli_job_template.yaml"
 DEFAULT_WORKFLOW_NAME = "ComfyUI workflow"
-# ComfyUI's supported_pt_extensions, plus .gguf for the GGUF loader nodes.
-MODEL_EXTENSIONS = (".ckpt", ".pt", ".pt2", ".bin", ".pth", ".safetensors", ".pkl", ".sft", ".gguf")
+# What a model file's name ends with: ComfyUI's supported_pt_extensions, the GGUF loader nodes'
+# .gguf, and .onnx, which Impact Pack registers its onnx folder type for. Not every extension a
+# folder type is registered for: ComfyUI's own configs and classifiers take .yaml and "", and ""
+# would make every string a model's name.
+MODEL_EXTENSIONS = (
+    ".ckpt", ".pt", ".pt2", ".bin", ".pth", ".safetensors", ".pkl", ".sft",
+    ".gguf", ".onnx",
+)  # fmt: skip
 # An absolute path on any system: one that starts with a separator, including a UNC or Windows
 # device path, which starts with two, or with a drive, such as C:\.
 _ABSOLUTE_PATH = re.compile(r"[\\/]|[A-Za-z]:[\\/]")

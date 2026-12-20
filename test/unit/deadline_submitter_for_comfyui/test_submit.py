@@ -319,6 +319,15 @@ def test_workflow_models():
     ]
 
 
+def test_workflow_models_include_onnx_models():
+    """Impact Pack's ONNXDetectorProvider lists its models from the onnx folder type."""
+    workflow = {
+        "1": {"class_type": "ONNXDetectorProvider", "inputs": {"model_name": "yolov8n-face.onnx"}},
+        "2": {"class_type": "StudioDetector", "inputs": {"model": "faces\\Detector.ONNX"}},
+    }
+    assert workflow_models(workflow) == ["faces/Detector.ONNX", "yolov8n-face.onnx"]
+
+
 def test_workflow_models_read_nested_inputs():
     """rgthree's Power Lora Loader holds each LoRA in a dict, which ComfyUI on Windows names with \\."""
     workflow = {
@@ -495,6 +504,24 @@ def test_windows_model_names_are_written_with_forward_slashes():
     # The request's workflow itself is left as it was.
     assert WINDOWS_MODEL_NAMES["4"]["inputs"]["ckpt_name"] == "SD1.5\\3d\\disney.safetensors"
     assert WINDOWS_MODEL_NAMES["5"]["inputs"]["lora_1"]["lora"] == "krea2\\Ink.SAFETENSORS"
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux", "darwin"])
+def test_windows_onnx_model_names_are_written_with_forward_slashes(platform):
+    """ComfyUI on Windows lists an ONNX model in a subfolder of the onnx folder with \\."""
+    workflow: dict[str, Any] = {
+        "2": {
+            "class_type": "ONNXDetectorProvider",
+            "inputs": {"model_name": "faces\\yolov8n-face-lindevs.onnx"},
+        }
+    }
+    written = submit.with_forward_slash_model_names(workflow, platform)
+    assert written["2"]["inputs"]["model_name"] == (
+        "faces/yolov8n-face-lindevs.onnx"
+        if platform == "win32"
+        else "faces\\yolov8n-face-lindevs.onnx"
+    )
+    assert workflow["2"]["inputs"]["model_name"] == "faces\\yolov8n-face-lindevs.onnx"
 
 
 def test_model_names_follow_this_machines_platform_by_default():

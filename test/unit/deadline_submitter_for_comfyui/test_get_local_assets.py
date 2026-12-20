@@ -4,6 +4,7 @@ import shutil
 import sys
 import types
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -19,8 +20,11 @@ from deadline.comfyui_submitter.get_local_assets import (
     find_workflow_local_embeddings,
     find_workflow_local_models,
     get_local_assets,
+    input_file_models,
+    listing_folders,
     node_file_inputs,
     node_pack_size,
+    pack_provided_models,
     stage_local_models,
     stage_local_node_packs,
     workflow_file_inputs,
@@ -118,8 +122,8 @@ def test_reads_only_file_inputs(comfy, tmp_path):
 def test_ignores_missing_files_and_models(comfy):
     touch(comfy["checkpoints"] / "notes.txt")
     touch(comfy["input"] / "notes.txt")
-    # Model discovery attaches models, with or without an annotation.
-    touch(comfy["input"] / "m.ckpt")
+    # Model discovery attaches models from the model folders.
+    touch(comfy["checkpoints"] / "m.ckpt")
     workflow = {
         "1": node("CheckpointLoaderSimple", ckpt_name="notes.txt"),
         "2": load_image("missing.png"),
@@ -128,6 +132,20 @@ def test_ignores_missing_files_and_models(comfy):
         "5": load_image("notes.png"),
     }
     assert assets(workflow, comfy) == LocalAssets([], [])
+
+
+def test_attaches_model_files_that_file_inputs_name_in_the_input_folder(comfy):
+    """
+    The node loads them from the input folder, with or without an annotation, not from a model
+    folder, such as a .onnx file uploaded into it.
+    """
+    onnx = touch(comfy["input"] / "faces" / "custom.onnx")
+    ckpt = touch(comfy["input"] / "m.ckpt")
+    workflow = {
+        "1": node("LoadVideo", file="faces/custom.onnx"),
+        "2": node("LoadVideo", file="m.ckpt [input]"),
+    }
+    assert assets(workflow, comfy) == LocalAssets(sorted([onnx, ckpt]), [])
 
 
 def test_attaches_any_file_a_file_input_names(comfy):
@@ -164,10 +182,10 @@ def test_invalid_annotated_value(comfy):
     assert found == LocalAssets([], [])
 
 
-def test_skips_model_files_and_directories(comfy, tmp_path):
+def test_skips_directories(comfy, tmp_path):
     touch(comfy["checkpoints"] / "a.safetensors")
-    touch(comfy["input"] / "a.safetensors")
     (comfy["diffusers"] / "sd-turbo").mkdir()
+    (comfy["input"] / "sd-turbo").mkdir()
     workflow = {"1": node("Loader", ckpt_name="a.safetensors", model_path="sd-turbo")}
     assert assets(workflow, comfy, {"Loader": {"ckpt_name", "model_path"}}) == LocalAssets([], [])
 
@@ -1125,6 +1143,507 @@ def test_find_workflow_local_models_reads_the_folder_declared_for_a_nested_name(
         {"loras/krea2/turbo.safetensors": lora},
         {"loras/krea2/turbo.safetensors": "loras"},
     )
+
+
+def test_find_workflow_local_models_attaches_onnx_models(tmp_path):
+    """Impact Pack's ONNXDetectorProvider lists the onnx folder type, which it registers for .onnx."""
+    model = touch(tmp_path / "onnx" / "yolov8n-face-lindevs.onnx")
+    folders = {
+        "checkpoints": ([str(tmp_path / "checkpoints")], {".safetensors"}),
+        "onnx": ([str(model.parent)], {".onnx"}),
+    }
+    api = {"1": node("ONNXDetectorProvider", model_name="yolov8n-face-lindevs.onnx")}
+    assert find_workflow_local_models({}, api, folders) == (
+        {"onnx/yolov8n-face-lindevs.onnx": model},
+        {"onnx/yolov8n-face-lindevs.onnx": "onnx"},
+    )
+
+
+class DWPreprocessor:
+    """As comfyui_controlnet_aux's DWPose Estimator offers its models: names it downloads."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {"image": ("IMAGE",)},
+            "optional": {
+                "bbox_detector": (["None", "yolox_l.torchscript.pt", "yolox_l.onnx"], {}),
+                "pose_estimator": (["dw-ll_ucoco_384_bs5.torchscript.pt", "dw-ll_ucoco.onnx"], {}),
+            },
+        }
+
+
+class DownloadAndLoadSAM2Model:
+    """As segment-anything-2's loader offers its models: names it downloads into models/sam2."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        choices = ["sam2_hiera_base_plus.safetensors", "sam2_hiera_small.safetensors"]
+        return {"required": {"model": (choices,), "precision": (["fp16", "bf16"],)}}
+
+
+def _folder_loader(*files: str) -> type:
+    """A loader that lists its model folder's files, as CheckpointLoaderSimple does."""
+    return type(
+        "Loader",
+        (),
+        {"INPUT_TYPES": classmethod(lambda cls: {"required": {"name": (list(files),)}})},
+    )
+
+
+def test_pack_provided_models_are_fixed_choices_that_no_model_folder_has(tmp_path):
+    """
+    DWPose Estimator and the SAM2 loader download their models where the submitter doesn't find
+    them as models, so their names are the packs' own. A checkpoint that this machine doesn't have
+    isn't one of its loader's choices, so it isn't.
+    """
+    annotators = tmp_path / "custom_nodes" / "comfyui_controlnet_aux" / "ckpts"
+    # Where a local run leaves them: by repository in controlnet_aux's annotators folder type,
+    # which is in the pack, and in models/sam2, which isn't a folder type.
+    touch(
+        annotators / "hr16" / "DWPose-TorchScript-BatchSize5" / "dw-ll_ucoco_384_bs5.torchscript.pt"
+    )
+    touch(annotators / "yzd-v" / "DWPose" / "yolox_l.onnx")
+    touch(tmp_path / "models" / "sam2" / "sam2_hiera_small.safetensors")
+    folders = {
+        "checkpoints": ([str(tmp_path / "models" / "checkpoints")], {".safetensors"}),
+        "onnx": ([str(tmp_path / "models" / "onnx")], {".onnx"}),
+        "annotators": ([str(annotators)], set[str]()),
+        "custom_nodes": ([str(tmp_path / "custom_nodes")], set[str]()),
+    }
+    touch(tmp_path / "models" / "checkpoints" / "other.safetensors")
+    api = {
+        "28": node(
+            "DWPreprocessor",
+            image=["1", 0],
+            bbox_detector="yolox_l.onnx",
+            pose_estimator="dw-ll_ucoco_384_bs5.torchscript.pt",
+        ),
+        "106": node(
+            "DownloadAndLoadSAM2Model", model="sam2_hiera_small.safetensors", precision="fp16"
+        ),
+        "4": node("CheckpointLoaderSimple", name="gone.safetensors"),
+    }
+    classes = {
+        "DWPreprocessor": DWPreprocessor,
+        "DownloadAndLoadSAM2Model": DownloadAndLoadSAM2Model,
+        "CheckpointLoaderSimple": _folder_loader("other.safetensors"),
+    }
+    # models/sam2 is a folder the loader could list, but it has only 1 of its choices.
+    listed = listing_folders(tmp_path / "models", folders)
+    assert tmp_path / "models" / "sam2" in listed
+    found = pack_provided_models(api, workflow_file_inputs(api, classes), folders, listed)
+    assert found.provided == {
+        "dw-ll_ucoco_384_bs5.torchscript.pt",
+        "sam2_hiera_small.safetensors",
+        "yolox_l.onnx",
+    }
+    assert found.unregistered == {}
+    # Nor are they attached: the job doesn't need them.
+    assert find_workflow_local_models({}, api, folders) == ({}, {})
+
+
+def test_a_fixed_choice_that_a_model_folder_has_is_attached(tmp_path):
+    """
+    The file in the model folder is attached, as any model is, so it isn't one that only the
+    pack provides. Without a file there, it's in custom_nodes, which doesn't count.
+    """
+    model = touch(tmp_path / "onnx" / "yolox_l.onnx")
+    touch(tmp_path / "custom_nodes" / "yolox_l.onnx")
+    folders = {
+        "onnx": ([str(model.parent)], {".onnx"}),
+        "custom_nodes": ([str(tmp_path / "custom_nodes")], set[str]()),
+    }
+    api = {"28": node("DWPreprocessor", bbox_detector="yolox_l.onnx")}
+    file_inputs = workflow_file_inputs(api, {"DWPreprocessor": DWPreprocessor})
+    assert pack_provided_models(api, file_inputs, folders).provided == set()
+    assert find_workflow_local_models({}, api, folders) == (
+        {"onnx/yolox_l.onnx": model},
+        {"onnx/yolox_l.onnx": "onnx"},
+    )
+    del folders["onnx"]
+    assert pack_provided_models(api, file_inputs, folders).provided == {"yolox_l.onnx"}
+
+
+def test_a_model_named_outside_its_nodes_choices_isnt_the_packs(tmp_path):
+    """
+    Only an input's whole value can be one of its choices. Wherever else the workflow names the
+    same model, it's loaded as any other, so it isn't the pack's.
+    """
+    folders = {"onnx": ([str(tmp_path / "onnx")], {".onnx"})}
+    classes = {
+        "DWPreprocessor": DWPreprocessor,
+        "DownloadAndLoadSAM2Model": DownloadAndLoadSAM2Model,
+    }
+    api = {
+        "28": node(
+            "DWPreprocessor",
+            bbox_detector="yolox_l.onnx",
+            # Another input's choice, and one in a dict.
+            pose_estimator="yolox_l.torchscript.pt",
+            extra={"model": "dw-ll_ucoco.onnx"},
+        ),
+        "29": node("DWPreprocessor", pose_estimator="dw-ll_ucoco.onnx"),
+        # A node with no definition here, which names the same model.
+        "30": node("StudioDetector", model="yolox_l.onnx"),
+        # One of the choices, written with other capitals, which ComfyUI refuses.
+        "106": node("DownloadAndLoadSAM2Model", model="SAM2_hiera_small.safetensors"),
+    }
+    assert pack_provided_models(api, workflow_file_inputs(api, classes), folders).provided == set()
+    # Without the StudioDetector, yolox_l.onnx is the pack's, and dw-ll_ucoco.onnx isn't.
+    del api["30"]
+    assert pack_provided_models(api, workflow_file_inputs(api, classes), folders).provided == {
+        "yolox_l.onnx"
+    }
+
+
+@pytest.mark.parametrize(
+    "file_inputs",
+    [{}, {"DWPreprocessor": frozenset()}, {"DWPreprocessor": FileInputs()}],
+    ids=["none", "plain", "no-choices"],
+)
+def test_nodes_without_choices_name_no_pack_models(tmp_path, file_inputs):
+    """Without the node's definition, such as outside ComfyUI, every model gets its warning."""
+    api = {
+        "28": node("DWPreprocessor", bbox_detector="yolox_l.onnx"),
+        "29": None,
+        "30": {"class_type": ["DWPreprocessor"], "inputs": {"bbox_detector": "yolox_l.onnx"}},
+        "31": {"class_type": "DWPreprocessor", "inputs": None},
+    }
+    assert pack_provided_models(api, file_inputs, {}).provided == set()
+    assert pack_provided_models(None, file_inputs, {}).provided == set()
+
+
+def test_models_a_node_lists_from_another_folder_arent_the_packs(tmp_path):
+    """
+    comfy_mtb's face restoration loader lists models/face_restore, which isn't a folder type
+    unless extra_model_paths.yaml adds it (nodes/faceenhance.py:22-75, utils.py:936-961), and its
+    face swap loader lists models/insightface (faceswap.py:56-75). The job can't attach their
+    models, and the workers' folders are empty. Each keeps a warning, with the folder.
+    """
+    face_restore = tmp_path / "models" / "face_restore"
+    insightface = tmp_path / "models" / "insightface"
+    touch(face_restore / "GFPGANv1.4.pth")
+    touch(face_restore / "codeformer.pth")
+    touch(insightface / "inswapper_128.onnx")
+    folders = {"checkpoints": ([str(tmp_path / "models" / "checkpoints")], {".safetensors"})}
+    touch(tmp_path / "models" / "checkpoints" / "m.safetensors")
+    api = {
+        "5": node("MTB_LoadFaceEnhanceModel", name="GFPGANv1.4.pth"),
+        "6": node("MTB_LoadFaceSwapModel", name="inswapper_128.onnx"),
+    }
+    classes = {
+        "MTB_LoadFaceEnhanceModel": _folder_loader("GFPGANv1.4.pth", "codeformer.pth"),
+        "MTB_LoadFaceSwapModel": _folder_loader("inswapper_128.onnx"),
+    }
+    file_inputs = workflow_file_inputs(api, classes)
+    listed = listing_folders(tmp_path / "models", folders)
+    # models/checkpoints is a folder type's, so it isn't one of them.
+    assert listed == [face_restore, insightface]
+    found = pack_provided_models(api, file_inputs, folders, listed)
+    assert found.provided == set()
+    assert found.unregistered == {
+        "GFPGANv1.4.pth": face_restore,
+        "inswapper_128.onnx": insightface,
+    }
+    # When the node's other choice isn't there, it doesn't list the folder.
+    (face_restore / "codeformer.pth").unlink()
+    found = pack_provided_models(api, file_inputs, folders, listed)
+    assert found.provided == {"GFPGANv1.4.pth"}
+
+
+def test_models_a_node_lists_from_the_input_folder_are_input_files(tmp_path):
+    """
+    Impact's ImageReceiver lists every file in the input folder (impact_pack.py:2449), so a
+    model file there is one of its choices. get_local_assets attaches it as an input file, so
+    the input folder isn't one of the folders that a node lists models from, which would warn
+    that the job can't attach it.
+    """
+    face = touch(tmp_path / "input" / "face.onnx")
+    touch(tmp_path / "input" / "fox.png")
+    receiver = type(
+        "ImageReceiver",
+        (),
+        {
+            "INPUT_TYPES": classmethod(
+                lambda cls: {"required": {"image": (["face.onnx", "fox.png"],)}}
+            )
+        },
+    )
+    api = {"5": node("ImageReceiver", image="face.onnx")}
+    file_inputs = workflow_file_inputs(api, {"ImageReceiver": receiver})
+    found = pack_provided_models(api, file_inputs, {}, listing_folders(tmp_path / "models", {}))
+    assert found.unregistered == {}
+    assert input_file_models(api, file_inputs, input_dir=tmp_path / "input") == {"face.onnx"}
+    attached = get_local_assets(api, input_dir=tmp_path / "input", file_inputs=file_inputs)
+    assert attached.filenames == [face]
+
+
+def test_a_choice_named_with_its_folder_in_front_is_in_that_model_folder(tmp_path):
+    """
+    Impact Subpack lists bbox/face_yolov8m.pt from ultralytics_bbox, which can be a folder of its
+    own on other storage, where <root>/<name> doesn't find it. The model is in a model folder,
+    so it isn't the pack's.
+    """
+    nas = touch(tmp_path / "nas" / "bbox" / "face_yolov8m.pt").parent
+    folders = {
+        "ultralytics": ([str(tmp_path / "models" / "ultralytics")], {".pt"}),
+        "ultralytics_bbox": ([str(nas)], {".pt"}),
+    }
+    provider = _folder_loader("bbox/face_yolov8m.pt")
+    api = {"5": node("UltralyticsDetectorProvider", name="bbox/face_yolov8m.pt")}
+    file_inputs = workflow_file_inputs(api, {"UltralyticsDetectorProvider": provider})
+    found = pack_provided_models(api, file_inputs, folders)
+    assert found.provided == set()
+    assert found.unregistered == {}
+    # Nor is it attached, since the worker's ultralytics_bbox isn't that folder.
+    assert find_workflow_local_models({}, api, folders) == ({}, {})
+
+
+def test_input_file_models_are_the_models_the_input_scan_attaches(tmp_path):
+    """
+    A file input's model file, or a choice's when the node lists the input folder, is attached
+    as an input file. A checkpoint loader doesn't list the input folder, so a checkpoint that
+    happens to be there too is still a model, and its copy there isn't attached.
+    """
+    inputs = tmp_path / "input"
+    for name in ("custom.onnx", "poses.pt", "m.safetensors", "out.onnx"):
+        touch(inputs / name)
+    touch(tmp_path / "output" / "render.onnx")
+    checkpoints = tmp_path / "models" / "checkpoints"
+    touch(checkpoints / "m.safetensors")
+    touch(checkpoints / "other.safetensors")
+    folders = {"checkpoints": ([str(checkpoints)], {".safetensors"})}
+    upload = type(
+        "Upload",
+        (),
+        {
+            "INPUT_TYPES": classmethod(
+                lambda cls: {"required": {"file": (["custom.onnx"], {"file_upload": True})}}
+            )
+        },
+    )
+    classes = {
+        "LoadOnnxUpload": upload,
+        "LoadPoseTensor": _folder_loader("poses.pt"),
+        "CheckpointLoaderSimple": _folder_loader("m.safetensors", "other.safetensors"),
+    }
+    api = {
+        "1": node("LoadOnnxUpload", file="custom.onnx"),
+        "2": node("LoadPoseTensor", name="poses.pt"),
+        "3": node("CheckpointLoaderSimple", name="m.safetensors"),
+        "4": node("LoadOnnxUpload", file="render.onnx [output]"),
+        # Missing, and named elsewhere too.
+        "5": node("LoadOnnxUpload", file="gone.onnx"),
+        "6": node("LoadOnnxUpload", file="out.onnx"),
+        "7": node("StudioLoader", model="out.onnx"),
+    }
+    file_inputs = workflow_file_inputs(api, classes)
+    found = input_file_models(
+        api, file_inputs, input_dir=inputs, output_dir=tmp_path / "output", model_folders=folders
+    )
+    assert found == {"custom.onnx", "poses.pt"}
+    # And get_local_assets attaches them, with out.onnx from the input folder, and not the
+    # checkpoint's copy there.
+    attached = get_local_assets(
+        api,
+        input_dir=inputs,
+        output_dir=tmp_path / "output",
+        file_inputs=file_inputs,
+        model_folders=folders,
+    )
+    assert attached.filenames == sorted(
+        [
+            inputs / "custom.onnx",
+            inputs / "out.onnx",
+            inputs / "poses.pt",
+            tmp_path / "output" / "render.onnx",
+        ]
+    )
+    # Without node definitions, only ComfyUI's own loaders' file inputs are read.
+    assert input_file_models(api, None, input_dir=inputs, model_folders=folders) == set()
+    assert input_file_models(None, file_inputs, input_dir=inputs, model_folders=folders) == set()
+
+
+def test_a_models_copy_in_the_input_folder_is_attached_only_when_its_node_lists_that_folder(
+    tmp_path,
+):
+    """
+    A checkpoint loader lists the checkpoints folder and loads its model from there, so a copy
+    in the input folder isn't attached: the job attaches the model, and the loader never reads
+    the copy. A loader with one model can't show which folder it lists, so it's taken to list
+    the model folder. A file input's file is attached all the same, and so is a choice that only
+    the input folder has, such as when a node offers the input folder's files beside fixed names.
+    """
+    inputs = tmp_path / "input"
+    for name in ("m.safetensors", "solo.safetensors", "mine.pt", "upload.safetensors"):
+        touch(inputs / name)
+    checkpoints = tmp_path / "models" / "checkpoints"
+    for name in ("m.safetensors", "other.safetensors", "solo.safetensors", "upload.safetensors"):
+        touch(checkpoints / name)
+    folders = {"checkpoints": ([str(checkpoints)], {".safetensors"})}
+    upload = type(
+        "Upload",
+        (),
+        {
+            "INPUT_TYPES": classmethod(
+                lambda cls: {"required": {"file": (["upload.safetensors"], {"file_upload": True})}}
+            )
+        },
+    )
+    classes = {
+        "CheckpointLoaderSimple": _folder_loader("m.safetensors", "other.safetensors"),
+        "OneCheckpointLoader": _folder_loader("solo.safetensors"),
+        "MergedLoader": _folder_loader("default.pt", "mine.pt"),
+        "Upload": upload,
+    }
+    api = {
+        "1": node("CheckpointLoaderSimple", name="m.safetensors"),
+        "2": node("OneCheckpointLoader", name="solo.safetensors"),
+        "3": node("MergedLoader", name="mine.pt"),
+        "4": node("Upload", file="upload.safetensors"),
+    }
+    file_inputs = workflow_file_inputs(api, classes)
+    found = get_local_assets(api, input_dir=inputs, file_inputs=file_inputs, model_folders=folders)
+    assert found == LocalAssets([inputs / "mine.pt", inputs / "upload.safetensors"], [])
+    assert input_file_models(api, file_inputs, input_dir=inputs, model_folders=folders) == {
+        "upload.safetensors"
+    }
+    # When the other checkpoint is in the input folder too, and in no model folder, the loader
+    # lists the input folder, and loads its model from there.
+    touch(inputs / "other.safetensors")
+    (checkpoints / "other.safetensors").unlink()
+    found = get_local_assets(api, input_dir=inputs, file_inputs=file_inputs, model_folders=folders)
+    assert inputs / "m.safetensors" in found.filenames
+    assert "m.safetensors" in input_file_models(
+        api, file_inputs, input_dir=inputs, model_folders=folders
+    )
+
+
+@pytest.mark.parametrize("model_folder", [False, True], ids=["input only", "a model folder too"])
+def test_a_choice_that_a_link_leads_out_to_still_shows_that_a_node_lists_the_input_folder(
+    tmp_path, model_folder
+):
+    """
+    A node that lists the input folder, links unresolved, offers the files that a link there
+    leads out to as well. get_local_assets doesn't attach those, but they're files there, so the
+    node lists the input folder: its value is attached as an input file, with no model warning,
+    even when a model folder has a file of that name too.
+    """
+    inputs = tmp_path / "input"
+    face = touch(inputs / "face.onnx")
+    touch(tmp_path / "elsewhere" / "other.onnx")
+    _folder_link(inputs / "linked", tmp_path / "elsewhere")
+    onnx = tmp_path / "models" / "onnx"
+    if model_folder:
+        touch(onnx / "face.onnx")
+    folders = {"onnx": ([str(onnx)], {".onnx"})}
+    loader = _folder_loader("face.onnx", "linked/other.onnx")
+    api = {"5": node("RecursiveInputLoader", name="face.onnx")}
+    file_inputs = workflow_file_inputs(api, {"RecursiveInputLoader": loader})
+    assert input_file_models(api, file_inputs, input_dir=inputs, model_folders=folders) == {
+        "face.onnx"
+    }
+    found = get_local_assets(api, input_dir=inputs, file_inputs=file_inputs, model_folders=folders)
+    assert found.filenames == [face]
+
+
+@pytest.mark.parametrize(
+    "others, lists_the_input_folder",
+    [(["fox.png"], True), ([], False), (["None"], False), (["fox.png", "other.onnx"], False)],
+    ids=["beside an image", "alone", "beside a placeholder", "beside an image and another model"],
+)
+def test_a_node_that_lists_the_input_folder_beside_images_attaches_a_model_file_there(
+    tmp_path, others, lists_the_input_folder
+):
+    """
+    Impact's ImageReceiver lists every file in the input folder. When its only model file is in
+    a model folder too, its images show that it lists the input folder, and the worker's node
+    reads the input copy, so that's attached. A loader that lists a model folder offers only its
+    model files, and placeholders such as "None": with nothing else that the input folder has,
+    the input is taken to list the model folder. A node that offers a model folder's files beside
+    the input folder's images, one of which the input folder doesn't have, lists the model folder
+    for its models.
+    """
+    inputs = tmp_path / "input"
+    face = touch(inputs / "face.onnx")
+    touch(inputs / "fox.png")
+    onnx = tmp_path / "models" / "onnx"
+    touch(onnx / "face.onnx")
+    touch(onnx / "other.onnx")
+    folders = {"onnx": ([str(onnx)], {".onnx"})}
+    api = {"5": node("ImageReceiver", name="face.onnx")}
+    loader = _folder_loader("face.onnx", *others)
+    file_inputs = workflow_file_inputs(api, {"ImageReceiver": loader})
+    found = get_local_assets(api, input_dir=inputs, file_inputs=file_inputs, model_folders=folders)
+    assert found.filenames == ([face] if lists_the_input_folder else [])
+    assert input_file_models(api, file_inputs, input_dir=inputs, model_folders=folders) == (
+        {"face.onnx"} if lists_the_input_folder else set()
+    )
+
+
+@pytest.mark.parametrize(
+    "value, folder, extensions",
+    [("poses/a.pt", "checkpoints", {".pt"}), ("faces/face.onnx", "onnx", {".onnx"})],
+    ids=["pt", "onnx"],
+)
+def test_a_model_folder_that_has_a_choice_only_by_its_base_name_doesnt_keep_its_input_copy_out(
+    tmp_path, value, folder, extensions
+):
+    """
+    Model discovery attaches only <root>/<name>, so a model folder that has the choice only by
+    its name without its leading folders doesn't make a tie: no model is attached for it, and
+    the input copy is the one the job gets. When the model folder has it by the same name, the
+    node's only model file is in both, and the input is taken to list the model folder.
+    """
+    inputs = tmp_path / "input"
+    copy = touch(inputs / value)
+    root = tmp_path / "models" / folder
+    touch(root / value.rsplit("/", 1)[1])
+    folders = {folder: ([str(root)], extensions)}
+    api = {"5": node("LoadPoseTensor", name=value)}
+    file_inputs = workflow_file_inputs(api, {"LoadPoseTensor": _folder_loader(value)})
+    found = get_local_assets(api, input_dir=inputs, file_inputs=file_inputs, model_folders=folders)
+    assert found.filenames == [copy]
+    assert input_file_models(api, file_inputs, input_dir=inputs, model_folders=folders) == {value}
+    touch(root / value)
+    found = get_local_assets(api, input_dir=inputs, file_inputs=file_inputs, model_folders=folders)
+    assert found.filenames == []
+    assert input_file_models(api, file_inputs, input_dir=inputs, model_folders=folders) == set()
+
+
+def test_a_mixed_lists_value_that_a_model_folder_has_only_by_its_base_name_is_attached(tmp_path):
+    """
+    A node that offers the input folder's files beside fixed names doesn't list the input folder
+    by _lists_its_folder. When a model folder has its value only by its name without its leading
+    folders, no model is attached for it either, so the input copy is.
+    """
+    inputs = tmp_path / "input"
+    copy = touch(inputs / "poses" / "a.pt")
+    checkpoints = tmp_path / "models" / "checkpoints"
+    touch(checkpoints / "a.pt")
+    folders = {"checkpoints": ([str(checkpoints)], {".pt"})}
+    api = {"5": node("MergedLoader", name="poses/a.pt")}
+    loader = _folder_loader("default.pt", "poses/a.pt")
+    file_inputs = workflow_file_inputs(api, {"MergedLoader": loader})
+    found = get_local_assets(api, input_dir=inputs, file_inputs=file_inputs, model_folders=folders)
+    assert found.filenames == [copy]
+
+
+def test_listing_folders_are_the_unregistered_folders_in_models(tmp_path):
+    """ComfyUI's input folder isn't one: get_local_assets attaches its files."""
+    models = tmp_path / "models"
+    for name in ("checkpoints", "sam2", "face_restore"):
+        (models / name).mkdir(parents=True)
+    touch(models / "put_models_here.txt")
+    folders: dict[str, Any] = {
+        "checkpoints": ([str(models / "checkpoints")], {".safetensors"}),
+        "broken": None,
+        "custom_nodes": ([str(tmp_path / "custom_nodes")], set[str]()),
+    }
+    assert listing_folders(models, folders) == [models / "face_restore", models / "sam2"]
+    assert listing_folders(None, folders) == []
+    assert listing_folders(tmp_path / "missing", folders) == []
 
 
 def _embedding_folders(*roots: Path) -> dict:

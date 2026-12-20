@@ -3,11 +3,11 @@
 Finds the local files an API-format ComfyUI workflow reads (input images, videos, audio and so on,
 but not custom nodes) and writes them to a job bundle's asset_references.yaml. Only the inputs
 that ComfyUI's node definitions mark as files, or offer files in, are read, and only files in
-ComfyUI's input, output and temp folders are attached. Model files are not part of that scan. A
-model the workflow loads, or a textual-inversion embedding that a prompt names, is attached at its
-original path when the job template supports mapped model roots; otherwise it is staged into the
-job's model directory. A custom node pack the workflow uses is staged into the job's custom nodes
-directory.
+ComfyUI's input, output and temp folders are attached, whatever their extension, other than a
+copy of a model that its node loads from a model folder. A model the workflow loads, or a
+textual-inversion embedding that a prompt names, is attached at its original path when the job
+template supports mapped model roots; otherwise it is staged into the job's model directory. A
+custom node pack the workflow uses is staged into the job's custom nodes directory.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import os
 import re
 import shutil
 import sys
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Self
@@ -246,6 +246,7 @@ def get_local_assets(
     output_dir: str | os.PathLike[str] | None = None,
     temp_dir: str | os.PathLike[str] | None = None,
     file_inputs: Mapping[str, Collection[str]] | None = None,
+    model_folders: ModelFolders | None = None,
 ) -> LocalAssets:
     """
     Returns the existing local files the workflow loads: the files its file inputs name, such as
@@ -259,7 +260,14 @@ def get_local_assets(
     "[output]" or "[temp]", a file in that folder. An absolute path isn't attached: the artist
     can add files from anywhere in the panel. Neither is a file or a folder's entry that leads
     out of its folder through a link. Each of those adds a warning, as do text inputs that hold
-    file paths. Model files are left out of this scan.
+    file paths. A file is attached whatever its extension, including a model file's, such as a
+    .onnx file that a node lists from the input folder.
+
+    model_folders is folder_paths.folder_names_and_paths. A combo input whose value names a
+    model file that a model folder has too, as <root>/<name>, loads it from there, unless the
+    input lists the input folder, as _lists_its_folder decides. So a checkpoint loader's model
+    that has a copy in the input folder isn't attached from there: the job attaches the model,
+    and the loader never reads the copy.
     """
     base = Path(os.path.abspath(input_dir))
     resolver = _Resolver(
@@ -289,6 +297,11 @@ def get_local_assets(
             if name not in marked and value not in choices.get(name, ()):
                 if isinstance(name, str) and _holds_a_path(value):
                     paths.append((node_id, name))
+                continue
+            # Such as a checkpoint loader's model, which the job attaches from its model folder.
+            if name not in marked and _from_a_model_folder(
+                resolver, model_folders, value, choices[name]
+            ):
                 continue
             try:
                 path, problem = resolver.resolve(value)
@@ -786,6 +799,260 @@ def find_workflow_local_models(
             found[model_id(folder, name)] = path
             directories[model_id(folder, name)] = folder
     return found, directories
+
+
+@dataclass
+class PackModels:
+    """
+    What pack_provided_models finds: the models that the workflow names only as one of its nodes'
+    own choices for an input, and that no registered model folder has.
+    """
+
+    # The ones that no folder the node could list has, so the pack provides them, such as DWPose
+    # Estimator's dw-ll_ucoco_384_bs5.torchscript.pt, which comfyui_controlnet_aux downloads into
+    # a folder of its own. They get no warning.
+    provided: set[str] = field(default_factory=set)
+    # The ones that a node lists from a folder that isn't a model folder, such as comfy_mtb's
+    # face restoration models in models/face_restore, by name, with that folder. The job can't
+    # attach them, so they keep a warning.
+    unregistered: dict[str, Path] = field(default_factory=dict)
+
+
+def pack_provided_models(
+    api_workflow: Any,
+    file_inputs: Mapping[str, Collection[str]],
+    folders: ModelFolders,
+    listed: Sequence[Path] = (),
+) -> PackModels:
+    """
+    The models the workflow loads, as workflow_models lists them, that it names only as one of
+    its nodes' own choices for an input, and that no registered model folder has, other than
+    custom_nodes, as <root>/<name> or as <root>/<name without its leading folders>. A loader
+    that lists a model folder offers only the files in it, so a model this machine doesn't have
+    isn't one of its choices. file_inputs is by node type, as workflow_file_inputs finds them.
+
+    listed is the other folders a node could list its choices from, as listing_folders finds
+    them. A model is in one when it's a file there, and so is every choice of that input that
+    names a model file: that node lists the folder, and the model is unregistered. Otherwise the
+    pack provides it, such as a pack's fixed names, which it downloads when the node runs. The
+    SAM2 loader offers 8, and downloads only the one the workflow chooses into models/sam2.
+    """
+    found = PackModels()
+    for name, uses in _named_only_in(api_workflow, file_inputs, _is_a_choice).items():
+        if _in_a_model_folder(folders, name):
+            continue
+        folder = next(
+            (
+                folder
+                for folder in listed
+                for value, choices in uses
+                if _lists(folder, value, choices)
+            ),
+            None,
+        )
+        if folder is None:
+            found.provided.add(name)
+        else:
+            found.unregistered[name] = folder
+    return found
+
+
+def input_file_models(
+    api_workflow: Any,
+    file_inputs: Mapping[str, Collection[str]] | None,
+    *,
+    input_dir: str | os.PathLike[str],
+    output_dir: str | os.PathLike[str] | None = None,
+    temp_dir: str | os.PathLike[str] | None = None,
+    model_folders: ModelFolders | None = None,
+) -> set[str]:
+    """
+    The models the workflow loads, as workflow_models lists them, that get_local_assets attaches
+    as input files instead, such as a .onnx or .pt file that a node lists from ComfyUI's input
+    folder. The workflow names each only as the value of a file input, or of a combo input that
+    lists the folder its file is in, as _lists_its_folder decides, and the file is there. So a
+    checkpoint loader's model that's also in the input folder is still a model. file_inputs,
+    model_folders and the input folders are as for get_local_assets.
+    """
+    resolver = _Resolver(
+        {
+            "input": Path(os.path.abspath(input_dir)),
+            "output": Path(os.path.abspath(output_dir)) if output_dir else None,
+            "temp": Path(os.path.abspath(temp_dir)) if temp_dir else None,
+        }
+    )
+
+    def attached(value: str) -> bool:
+        try:
+            return resolver.resolve(value)[0] is not None
+        except (OSError, ValueError):
+            return False
+
+    def is_input_file(
+        name: Any, value: str, marked: Collection[str], choices: Mapping[Any, frozenset[str]]
+    ) -> bool:
+        if name in marked:
+            return attached(value)
+        offered = choices.get(name, frozenset())
+        return (
+            value in offered
+            and attached(value)
+            and _lists_its_folder(resolver, model_folders, value, offered)
+        )
+
+    file_inputs = CORE_FILE_INPUTS if file_inputs is None else file_inputs
+    return set(_named_only_in(api_workflow, file_inputs, is_input_file))
+
+
+def listing_folders(models_dir: str | os.PathLike[str] | None, folders: ModelFolders) -> list[Path]:
+    """
+    The folders that a node could list its models from that aren't ComfyUI's model folders: each
+    folder directly in its models folder (folder_paths.models_dir) that isn't a registered folder
+    type's, such as models/face_restore, which comfy_mtb lists its face restoration models from,
+    and models/sam2, where the SAM2 loader downloads its models. A folder that can't be read is
+    left out. ComfyUI's input folder isn't one: get_local_assets attaches a model file that a node
+    lists from there, or warns that it can't.
+    """
+    found: list[Path] = []
+    if not models_dir:
+        return found
+    registered = {
+        os.path.normcase(os.path.abspath(root))
+        for entry in folders.values()
+        for root in _folder_entry(entry)[0]
+    }
+    try:
+        entries = sorted(Path(os.path.abspath(models_dir)).iterdir())
+    except (OSError, ValueError):
+        return found
+    for entry in entries:
+        try:
+            if entry.is_dir() and os.path.normcase(str(entry)) not in registered:
+                found.append(entry)
+        except OSError:
+            continue
+    return found
+
+
+def _is_a_choice(
+    name: Any, value: str, marked: Collection[str], choices: Mapping[Any, frozenset[str]]
+) -> bool:
+    return value in choices.get(name, ())
+
+
+def _named_only_in(
+    api_workflow: Any,
+    file_inputs: Mapping[str, Collection[str]],
+    where: Callable[[Any, str, Collection[str], Mapping[Any, frozenset[str]]], bool],
+) -> dict[str, list[tuple[str, frozenset[str]]]]:
+    """
+    The models the workflow loads, as workflow_models lists them, that it names only as the
+    whole value of inputs for which where(input name, value, the node type's file inputs, their
+    choices) holds, each with those values and the input's choices. Wherever else the workflow
+    names a model, such as in a dict, under another input or in a node with no definition, it's
+    loaded as any other. file_inputs is by node type, as workflow_file_inputs finds them.
+    """
+    if not isinstance(api_workflow, dict):
+        return {}
+    uses: dict[str, list[tuple[str, frozenset[str]]]] = {}
+    # The workflow without those inputs, which names the models it loads anywhere else.
+    elsewhere: dict[Any, Any] = {}
+    for node_id, node in api_workflow.items():
+        if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+            continue
+        class_type = node.get("class_type")
+        marked = file_inputs.get(class_type, ()) if isinstance(class_type, str) else ()
+        choices = marked.choices if isinstance(marked, FileInputs) else {}
+        kept = {}
+        for name, value in node["inputs"].items():
+            if isinstance(value, str) and where(name, value, marked, choices):
+                offered = choices.get(name, frozenset())
+                uses.setdefault(value.replace("\\", "/"), []).append((value, offered))
+            else:
+                kept[name] = value
+        elsewhere[node_id] = {"inputs": kept}
+    only = set(workflow_models(api_workflow)) - set(workflow_models(elsewhere))
+    return {name: uses[name] for name in sorted(only) if name in uses}
+
+
+def _in_a_model_folder(folders: ModelFolders, name: str) -> bool:
+    """
+    Whether a registered model folder, other than custom_nodes, has the model: as <root>/<name>,
+    as model discovery finds it, or as <root>/<name without its leading folders>. A node can list
+    a model with its folder's name in front, such as Impact Subpack's bbox/face_yolov8m.pt from
+    ultralytics_bbox, which can be a folder of its own on other storage.
+    """
+    parts = name.split("/")
+    return any(_search_local_models(folders, "/".join(parts[i:]), ()) for i in range(len(parts)))
+
+
+def _a_model_folder_has(folders: ModelFolders, name: str) -> bool:
+    """
+    Whether a registered model folder, other than custom_nodes, has the model as <root>/<name>:
+    the file that model discovery attaches for it.
+    """
+    return bool(_search_local_models(folders, name.replace("\\", "/"), ()))
+
+
+def _from_a_model_folder(
+    resolver: _Resolver, folders: ModelFolders | None, value: str, offered: Collection[str]
+) -> bool:
+    """
+    Whether a combo input that offers these choices loads its value from a model folder, rather
+    than from ComfyUI's input, output or temp folder: the value names a model file, a model
+    folder has it as <root>/<name>, and the input doesn't list the folder the resolver finds it
+    in. One that a model folder has only by its name without its leading folders isn't attached
+    as a model, so its copy in the input folder is the one the job gets.
+    """
+    if not folders or not value.lower().endswith(MODEL_EXTENSIONS):
+        return False
+    return _a_model_folder_has(folders, value) and not _lists_its_folder(
+        resolver, folders, value, offered
+    )
+
+
+def _lists_its_folder(
+    resolver: _Resolver, folders: ModelFolders | None, value: str, offered: Collection[str]
+) -> bool:
+    """
+    Whether a combo input that offers these choices lists the folder that the resolver finds its
+    value in, such as Impact's ImageReceiver, which lists ComfyUI's input folder, as far as the
+    disk shows: the value and every other choice that names a model file are files there, one
+    that a link leads out of the folder to included, and either a choice that doesn't name a
+    model file is a file there too, such as ImageReceiver's images, or a model folder doesn't
+    have them all as <root>/<name>. A loader that lists a model folder offers that folder's model
+    files, and placeholders such as "None", so a copy of its value in the input folder is there
+    by chance, and the loader's other models aren't. When a model folder has every one, the input
+    is taken to list the model folder, as a loader with one model does.
+    """
+    models = {value, *(choice for choice in offered if choice.lower().endswith(MODEL_EXTENSIONS))}
+    if not all(resolver.is_file(name) for name in models):
+        return False
+    if any(
+        not choice.lower().endswith(MODEL_EXTENSIONS) and resolver.is_file(choice)
+        for choice in offered
+    ):
+        return True
+    return not (folders and all(_a_model_folder_has(folders, name) for name in models))
+
+
+def _lists(folder: Path, value: str, choices: Collection[str]) -> bool:
+    """
+    Whether a node input that offers these choices lists the folder, as far as the disk shows:
+    its value is a file there, and so is every choice that names a model file. A pack's fixed
+    names aren't all in a folder it downloads only the one it needs into.
+    """
+    for name in (
+        value,
+        *(choice for choice in choices if choice.lower().endswith(MODEL_EXTENSIONS)),
+    ):
+        try:
+            path = _Resolver._contained(folder, name)
+            if path is None or not path.is_file():
+                return False
+        except (OSError, ValueError):
+            return False
+    return True
 
 
 def find_workflow_local_embeddings(
@@ -1420,9 +1687,32 @@ class _Resolver:
             self._resolved[value] = self._resolve(value)
         return self._resolved[value]
 
+    def is_file(self, value: str) -> bool:
+        """
+        Whether the value names a file in its folder, as resolve reads it, including one that a
+        link leads out of the folder to, which resolve refuses.
+        """
+        try:
+            return self._locate(value)[0] is not None
+        except (OSError, ValueError):
+            return False
+
     def _resolve(self, value: str) -> tuple[Path | None, str | None]:
+        path, problem, kind = self._locate(value)
+        root = self._roots.get(kind)
+        if path is None or root is None:
+            return None, problem
+        if not leads_inside(path, self._real_root(kind, root)):
+            return None, f"links outside ComfyUI's {kind} folder, so it isn't attached"
+        return path, None
+
+    def _locate(self, value: str) -> tuple[Path | None, str | None, str]:
+        """
+        The file the value names in its folder, whether or not a link leads out of the folder to
+        it, or None, with why it isn't attached when the artist should know, and the folder's kind.
+        """
         if len(value) > _MAX_VALUE_LENGTH or any(c in value for c in "\n\r\0"):
-            return None, None
+            return None, None, "input"
 
         annotated = _ANNOTATED.fullmatch(value)
         kind, name = (annotated["directory"], annotated["name"]) if annotated else ("input", value)
@@ -1432,22 +1722,20 @@ class _Resolver:
         # send the user's credentials to a host that a downloaded workflow names. An absolute
         # path can name any file on the disk: the artist adds those in the panel.
         if _ABSOLUTE_PATH.match(name) or PurePath(name).is_absolute():
-            return None, "is an absolute path, so it isn't attached automatically"
-        # Such as "" or ".", which name a folder, and a model, which model discovery attaches.
-        if not PurePath(name).name or name.lower().endswith(MODEL_EXTENSIONS):
-            return None, None
+            return None, "is an absolute path, so it isn't attached automatically", kind
+        # Such as "" or ".", which name a folder.
+        if not PurePath(name).name:
+            return None, None, kind
 
         root = self._roots.get(kind)
         if root is None:
-            return None, None
+            return None, None, kind
         path = self._contained(root, name)
         if path is None:
-            return None, f"isn't in ComfyUI's {kind} folder, so it isn't attached"
+            return None, f"isn't in ComfyUI's {kind} folder, so it isn't attached", kind
         if not path.is_file():
-            return None, None
-        if not leads_inside(path, self._real_root(kind, root)):
-            return None, f"links outside ComfyUI's {kind} folder, so it isn't attached"
-        return path, None
+            return None, None, kind
+        return path, None, kind
 
     @staticmethod
     def _contained(directory: Path, name: str) -> Path | None:

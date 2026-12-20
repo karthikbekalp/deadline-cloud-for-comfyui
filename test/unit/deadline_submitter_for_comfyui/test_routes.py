@@ -70,6 +70,7 @@ def comfy(monkeypatch, tmp_path):
             get_output_directory=lambda: str(tmp_path / "output"),
             get_input_directory=lambda: str(tmp_path / "input"),
             get_temp_directory=lambda: str(tmp_path / "temp"),
+            models_dir=str(tmp_path / "models"),
             folder_names_and_paths={
                 "checkpoints": ([str(tmp_path / "models" / "checkpoints")], {".safetensors"}),
                 "vae": ([str(tmp_path / "models" / "vae")], {".safetensors"}),
@@ -2897,6 +2898,637 @@ def test_bundles_keep_the_other_copy_of_an_embedding_the_artist_removed_one_of(c
         (
             "embedding:badhandv4 won't be attached, since you removed it under Attachments. "
             "ComfyUI on the workers leaves it out of the prompt unless they already have it."
+        )
+    ]
+
+
+def _onnx_folder(comfy, *names: str) -> Path:
+    """
+    The onnx folder type, which Impact Pack registers for .onnx files (impact_pack.py:55), with
+    these files in it. ONNXDetectorProvider lists its models from it.
+    """
+    root = comfy.tmp_path / "models" / "onnx"
+    comfy.routes.folder_paths.folder_names_and_paths["onnx"] = ([str(root)], {".onnx"})
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_bytes(b"onnx")
+    return root
+
+
+def _onnx_detector(model_name: str) -> dict[str, Any]:
+    """WORKFLOW, with Impact Pack's ONNXDetectorProvider in place of its checkpoint loader."""
+    return {
+        **WORKFLOW,
+        "4": {"class_type": "ONNXDetectorProvider", "inputs": {"model_name": model_name}},
+    }
+
+
+def test_plan_attaches_onnx_models_from_their_folder(comfy, monkeypatch):
+    """
+    Impact 05: the model wasn't attached and nothing warned, so on the worker "the server reports
+    0 installed options for model_name". As ComfyUI lists the folder, the model is one of the
+    node's choices, and it's attached as any other model is.
+    """
+    model = _onnx_folder(comfy, "yolov8n-face-lindevs.onnx") / "yolov8n-face-lindevs.onnx"
+    _node_definitions(
+        monkeypatch,
+        {"ONNXDetectorProvider": {"required": {"model_name": (["yolov8n-face-lindevs.onnx"],)}}},
+    )
+    workflow = _onnx_detector("yolov8n-face-lindevs.onnx")
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["localModels"] == [
+        {
+            "id": "onnx/yolov8n-face-lindevs.onnx",
+            "name": "yolov8n-face-lindevs.onnx",
+            "directory": "onnx",
+            "path": str(model),
+        }
+    ]
+    assert plan["warnings"] == []
+
+
+def test_bundles_warn_about_an_onnx_model_the_artist_removed(comfy, monkeypatch):
+    """It's one of the node's choices, but it's in a model folder, so the job needs it."""
+    _onnx_folder(comfy, "yolov8n-face-lindevs.onnx")
+    _node_definitions(
+        monkeypatch,
+        {"ONNXDetectorProvider": {"required": {"model_name": (["yolov8n-face-lindevs.onnx"],)}}},
+    )
+    body = {
+        "workflow": _onnx_detector("yolov8n-face-lindevs.onnx"),
+        "name": "fox",
+        "excludedModels": ["onnx/yolov8n-face-lindevs.onnx"],
+    }
+    status, response = run(call(comfy, "/deadline/bundle", body))
+    assert status == 200, response
+    references = yaml.safe_load(
+        (Path(response["job_bundle"]) / "asset_references.yaml").read_text()
+    )
+    assert references["assetReferences"]["inputs"]["filenames"] == []
+    assert response["warnings"] == [
+        (
+            "yolov8n-face-lindevs.onnx won't be attached, since you removed it under Attachments. "
+            "The job fails unless the workers already have it."
+        )
+    ]
+
+
+def test_plan_warns_about_onnx_models_with_no_local_file(comfy, monkeypatch):
+    _onnx_folder(comfy, "other.onnx")
+    # ComfyUI lists the folder, where the model isn't, so it isn't one of the node's choices.
+    _node_definitions(
+        monkeypatch, {"ONNXDetectorProvider": {"required": {"model_name": (["other.onnx"],)}}}
+    )
+    workflow = _onnx_detector("yolov8n-face-lindevs.onnx")
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["localModels"] == []
+    assert plan["warnings"] == [
+        MISSING_CHECKPOINT.replace("m.safetensors", "yolov8n-face-lindevs.onnx")
+    ]
+
+
+def test_bundles_attach_onnx_models_by_the_name_the_job_loads_on_windows(comfy, monkeypatch):
+    """ComfyUI on Windows lists an ONNX model in a subfolder with \\, and the workers with /."""
+    monkeypatch.setattr(
+        comfy.routes,
+        "with_forward_slash_model_names",
+        lambda workflow: submit.with_forward_slash_model_names(workflow, "win32"),
+    )
+    root = _onnx_folder(comfy, "faces/yolov8n-face-lindevs.onnx")
+    workflow = _onnx_detector("faces\\yolov8n-face-lindevs.onnx")
+    status, response = run(call(comfy, "/deadline/bundle", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, response
+    bundle = Path(response["job_bundle"])
+    written = json.loads((bundle / "fox_api.json").read_text())
+    assert written["4"]["inputs"]["model_name"] == "faces/yolov8n-face-lindevs.onnx"
+    references = yaml.safe_load((bundle / "asset_references.yaml").read_text())
+    assert references["assetReferences"]["inputs"]["filenames"] == [
+        str(root / "faces" / "yolov8n-face-lindevs.onnx")
+    ]
+    # The worker's onnx folder type is the attached folder, where it lists that name.
+    assert _mapped_model_folders(bundle) == {"onnx": [str(root)]}
+    assert response["warnings"] == []
+
+
+# As comfyui_controlnet_aux's DWPose Estimator offers its models (node_wrappers/dwpose.py:54-72)
+# and segment-anything-2's loader its own (nodes.py:23-32): fixed names they download. DW_POSE is
+# DWPose Estimator's default pose model.
+DW_POSE = "dw-ll_ucoco_384_bs5.torchscript.pt"
+DW_PREPROCESSOR = {
+    "required": {"image": ("IMAGE",)},
+    "optional": {
+        "bbox_detector": (
+            ["None", "yolox_l.torchscript.pt", "yolox_l.onnx", "yolo_nas_l_fp16.onnx"],
+            {"default": "yolox_l.onnx"},
+        ),
+        "pose_estimator": (
+            [DW_POSE, "dw-ll_ucoco_384.onnx", "dw-ll_ucoco.onnx"],
+            {"default": DW_POSE},
+        ),
+    },
+}
+SAM2_LOADER = {
+    "required": {
+        "model": (["sam2_hiera_base_plus.safetensors", "sam2_hiera_small.safetensors"],),
+        "segmentor": (["single_image", "video", "automaskgenerator"],),
+    }
+}
+
+
+@pytest.mark.parametrize("template", ["supplied", "without ModelDirectory"])
+def test_fixed_choices_that_the_pack_downloads_dont_warn(comfy, monkeypatch, template):
+    """
+    controlnet_aux 03 and KJNodes 04 and 05: the advice to put these in the models folder can't
+    work. The packs download them on the worker, into folders that the submitter doesn't attach
+    models from, even after a local run. A checkpoint that's really missing isn't one of its
+    loader's choices, since ComfyUI lists the folder, so it still warns.
+    """
+    if template != "supplied":
+        no_models = comfy.tmp_path / "template.yaml"
+        no_models.write_text(
+            "specificationVersion: jobtemplate-2023-09\nname: x\n"
+            "parameterDefinitions:\n- name: WorkflowFile\n  type: PATH\n"
+            "steps:\n- name: s\n  script:\n    actions:\n      onRun:\n        command: 'true'\n"
+        )
+        monkeypatch.setenv(submit.TEMPLATE_ENV_VAR, str(no_models))
+    # Where a local run left them: in controlnet_aux's annotators folder type, by repository,
+    # and in models/sam2, which isn't a folder type.
+    annotators = comfy.tmp_path / "custom_nodes" / "comfyui_controlnet_aux" / "ckpts"
+    comfy.routes.folder_paths.folder_names_and_paths["annotators"] = ([str(annotators)], set())
+    _onnx_folder(comfy)
+    for path in (
+        annotators / "hr16" / "DWPose-TorchScript-BatchSize5" / DW_POSE,
+        annotators / "yzd-v" / "DWPose" / "yolox_l.onnx",
+        comfy.tmp_path / "models" / "sam2" / "sam2_hiera_small.safetensors",
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"model")
+    _node_definitions(
+        monkeypatch,
+        {
+            "DWPreprocessor": DW_PREPROCESSOR,
+            "DownloadAndLoadSAM2Model": SAM2_LOADER,
+            # As ComfyUI lists the checkpoints folder, where m.safetensors isn't.
+            "CheckpointLoaderSimple": {"required": {"ckpt_name": (["other.safetensors"],)}},
+        },
+    )
+    workflow = {
+        **WORKFLOW,
+        "28": {
+            "class_type": "DWPreprocessor",
+            "inputs": {"bbox_detector": "yolox_l.onnx", "pose_estimator": DW_POSE},
+        },
+        "106": {
+            "class_type": "DownloadAndLoadSAM2Model",
+            "inputs": {"model": "sam2_hiera_small.safetensors", "segmentor": "single_image"},
+        },
+    }
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["localModels"] == []
+    assert plan["warnings"] == [
+        (
+            MISSING_CHECKPOINT
+            if template == "supplied"
+            else (
+                "m.safetensors won't be attached, since the job template has no ModelDirectory "
+                "parameter to attach models through. The job fails unless the workers already "
+                "have it."
+            )
+        )
+    ]
+
+
+def test_bundles_dont_warn_about_fixed_choices_that_the_pack_downloads(comfy, monkeypatch):
+    """The job's warnings are the plan's, and the job doesn't attach the pack's models."""
+    _node_definitions(
+        monkeypatch,
+        {
+            "DWPreprocessor": DW_PREPROCESSOR,
+            "CheckpointLoaderSimple": {"required": {"ckpt_name": (["other.safetensors"],)}},
+        },
+    )
+    workflow = {
+        **WORKFLOW,
+        "28": {
+            "class_type": "DWPreprocessor",
+            "inputs": {"bbox_detector": "yolox_l.onnx", "pose_estimator": "dw-ll_ucoco.onnx"},
+        },
+    }
+    status, response = run(call(comfy, "/deadline/bundle", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, response
+    assert response["warnings"] == [MISSING_CHECKPOINT]
+    references = yaml.safe_load(
+        (Path(response["job_bundle"]) / "asset_references.yaml").read_text()
+    )
+    assert references["assetReferences"]["inputs"]["filenames"] == []
+    written = json.loads((Path(response["job_bundle"]) / "fox_api.json").read_text())
+    assert written["28"]["inputs"]["bbox_detector"] == "yolox_l.onnx"
+
+
+def _checkpoint(comfy) -> None:
+    """WORKFLOW's checkpoint, so that the model warnings are about the other models."""
+    path = comfy.tmp_path / "models" / "checkpoints" / "m.safetensors"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"m")
+
+
+def _files(root: Path, *names: str) -> None:
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_bytes(b"x")
+
+
+def test_plan_warns_about_models_a_node_lists_from_another_folder(comfy, monkeypatch):
+    """
+    comfy_mtb's face restoration and face swap loaders list models/face_restore and
+    models/insightface, which aren't folder types (nodes/faceenhance.py:22-75, faceswap.py:56-75).
+    The job can't attach their models, and on the worker the node lists an empty folder.
+    """
+    _checkpoint(comfy)
+    _files(
+        comfy.tmp_path / "models", "face_restore/GFPGANv1.4.pth", "insightface/inswapper_128.onnx"
+    )
+    _node_definitions(
+        monkeypatch,
+        {
+            "MTB_LoadFaceEnhanceModel": {
+                "required": {
+                    "model_name": (["GFPGANv1.4.pth"], {"default": "None"}),
+                    "upscale": ("INT", {"default": 1}),
+                }
+            },
+            "MTB_LoadFaceSwapModel": {
+                "required": {"faceswap_model": (["inswapper_128.onnx"], {"default": "None"})}
+            },
+        },
+    )
+    workflow = {
+        **WORKFLOW,
+        "5": {
+            "class_type": "MTB_LoadFaceEnhanceModel",
+            "inputs": {"model_name": "GFPGANv1.4.pth", "upscale": 1},
+        },
+        "6": {
+            "class_type": "MTB_LoadFaceSwapModel",
+            "inputs": {"faceswap_model": "inswapper_128.onnx"},
+        },
+    }
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert [model["id"] for model in plan["localModels"]] == ["checkpoints/m.safetensors"]
+    assert plan["warnings"] == [
+        (
+            f"{name} won't be attached, since it's in models/{folder}, which isn't one of "
+            "ComfyUI's model folders. The job fails unless the workers already have it."
+        )
+        for name, folder in (
+            ("GFPGANv1.4.pth", "face_restore"),
+            ("inswapper_128.onnx", "insightface"),
+        )
+    ]
+
+
+def test_plan_attaches_model_files_a_node_lists_from_the_input_folder(comfy, monkeypatch):
+    """
+    Impact's ImageReceiver lists every file in the input folder (impact_pack.py:2449), and a
+    node can list the input folder's .pt files. The node loads them from there, so they're
+    attached as input files, with no model warning.
+    """
+    _checkpoint(comfy)
+    inputs = comfy.tmp_path / "input"
+    _files(inputs, "face.onnx", "fox.png", "poses.pt")
+    _node_definitions(
+        monkeypatch,
+        {
+            "ImageReceiver": {
+                "required": {
+                    "image": (["face.onnx", "fox.png", "poses.pt"],),
+                    "link_id": ("INT", {"default": 0}),
+                }
+            },
+            "LoadPoseTensor": {"required": {"file": (["poses.pt"],)}},
+        },
+    )
+    workflow = {
+        **WORKFLOW,
+        "5": {"class_type": "ImageReceiver", "inputs": {"image": "face.onnx", "link_id": 0}},
+        "6": {"class_type": "LoadPoseTensor", "inputs": {"file": "poses.pt"}},
+    }
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["attachments"]["filenames"] == [str(inputs / "face.onnx"), str(inputs / "poses.pt")]
+    assert [model["id"] for model in plan["localModels"]] == ["checkpoints/m.safetensors"]
+    assert plan["warnings"] == []
+
+
+def test_bundles_attach_an_uploaded_onnx_file_as_an_input_file(comfy, monkeypatch):
+    """A file input's value names a file in the input folder, whatever its extension."""
+    _checkpoint(comfy)
+    _files(comfy.tmp_path / "input", "custom.onnx")
+    _node_definitions(
+        monkeypatch,
+        {"LoadOnnxUpload": {"required": {"file": (["custom.onnx"], {"file_upload": True})}}},
+    )
+    workflow = {
+        **WORKFLOW,
+        "5": {"class_type": "LoadOnnxUpload", "inputs": {"file": "custom.onnx"}},
+    }
+    status, response = run(call(comfy, "/deadline/bundle", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, response
+    references = yaml.safe_load(
+        (Path(response["job_bundle"]) / "asset_references.yaml").read_text()
+    )
+    assert str(comfy.tmp_path / "input" / "custom.onnx") in (
+        references["assetReferences"]["inputs"]["filenames"]
+    )
+    assert response["warnings"] == []
+
+
+def test_plan_warns_about_a_choice_named_with_its_folder_in_front(comfy, monkeypatch):
+    """
+    Impact Subpack lists bbox/face_yolov8m.pt from ultralytics_bbox, here a folder on other
+    storage, while models/ultralytics is empty. The model is in a model folder, so it isn't the
+    pack's, but it isn't attached: the worker's ultralytics_bbox is the attached ultralytics
+    folder's bbox.
+    """
+    _checkpoint(comfy)
+    nas = comfy.tmp_path / "nas" / "bbox"
+    _files(nas, "face_yolov8m.pt")
+    paths = comfy.routes.folder_paths.folder_names_and_paths
+    paths["ultralytics_bbox"] = ([str(nas)], {".pt"})
+    paths["ultralytics"] = ([str(comfy.tmp_path / "models" / "ultralytics")], {".pt"})
+    _node_definitions(
+        monkeypatch,
+        {"UltralyticsDetectorProvider": {"required": {"model_name": (["bbox/face_yolov8m.pt"],)}}},
+    )
+    workflow = {
+        **WORKFLOW,
+        "5": {
+            "class_type": "UltralyticsDetectorProvider",
+            "inputs": {"model_name": "bbox/face_yolov8m.pt"},
+        },
+    }
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["warnings"] == [MISSING_CHECKPOINT.replace("m.safetensors", "bbox/face_yolov8m.pt")]
+
+
+@pytest.mark.parametrize("failing", ["input_file_models", "pack_provided_models"])
+def test_plan_keeps_model_warnings_when_the_lookup_fails(comfy, monkeypatch, caplog, failing):
+    """
+    A failed lookup finds no models that the packs provide or that the job attaches as input
+    files, so each model keeps its warning.
+    """
+    _node_definitions(monkeypatch, {"DWPreprocessor": DW_PREPROCESSOR})
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(comfy.routes, failing, fail)
+    workflow = {
+        **WORKFLOW,
+        "28": {
+            "class_type": "DWPreprocessor",
+            "inputs": {"bbox_detector": "yolox_l.onnx", "pose_estimator": DW_POSE},
+        },
+    }
+    with caplog.at_level("ERROR", logger=comfy.routes.logger.name):
+        status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["warnings"] == [
+        MISSING_CHECKPOINT.replace("m.safetensors", f"{DW_POSE}, m.safetensors, yolox_l.onnx")
+    ]
+    assert "Couldn't find which models aren't in a model folder" in caplog.text
+
+
+def _without_model_directory(comfy, monkeypatch) -> None:
+    """A job template without ModelDirectory, which can't attach models."""
+    path = comfy.tmp_path / "template.yaml"
+    path.write_text(
+        "specificationVersion: jobtemplate-2023-09\nname: x\n"
+        "parameterDefinitions:\n- name: WorkflowFile\n  type: PATH\n"
+        "steps:\n- name: s\n  script:\n    actions:\n      onRun:\n        command: 'true'\n"
+    )
+    monkeypatch.setenv(submit.TEMPLATE_ENV_VAR, str(path))
+
+
+@pytest.mark.parametrize("template", ["supplied", "without ModelDirectory"])
+@pytest.mark.parametrize(
+    "checkpoints",
+    [["m.safetensors", "other.safetensors"], ["m.safetensors"]],
+    ids=["two checkpoints", "one checkpoint"],
+)
+def test_plan_doesnt_attach_a_models_copy_in_the_input_folder(
+    comfy, monkeypatch, template, checkpoints
+):
+    """
+    CheckpointLoaderSimple lists the checkpoints folder, and loads its model from there, so a copy
+    in the input folder isn't attached, whatever the template: it would be uploaded, and
+    downloaded by every session, for a loader that never reads it. With one checkpoint, the
+    loader can't show which folder it lists, so it's taken to list the checkpoints folder.
+    """
+    if template != "supplied":
+        _without_model_directory(comfy, monkeypatch)
+    _checkpoint(comfy)
+    _files(comfy.tmp_path / "models" / "checkpoints", *checkpoints)
+    _files(comfy.tmp_path / "input", "m.safetensors")
+    _node_definitions(
+        monkeypatch, {"CheckpointLoaderSimple": {"required": {"ckpt_name": (checkpoints,)}}}
+    )
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": WORKFLOW, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["attachments"]["filenames"] == []
+    if template == "supplied":
+        assert [model["id"] for model in plan["localModels"]] == ["checkpoints/m.safetensors"]
+        assert plan["warnings"] == []
+    else:
+        assert plan["localModels"] == []
+        assert plan["warnings"] == [
+            (
+                "m.safetensors won't be attached, since the job template has no ModelDirectory "
+                "parameter to attach models through. The job fails unless the workers already "
+                "have it."
+            )
+        ]
+
+
+def test_bundles_attach_a_models_copy_only_when_its_node_lists_the_input_folder(comfy, monkeypatch):
+    """
+    Without the panel's list, the bundle attaches the input files as the plan does: not the
+    checkpoint's copy, but a choice that only the input folder has, such as when a node offers
+    the input folder's files beside fixed names, with no warning.
+    """
+    _checkpoint(comfy)
+    inputs = comfy.tmp_path / "input"
+    _files(inputs, "m.safetensors", "mine.pt")
+    _node_definitions(
+        monkeypatch,
+        {
+            "CheckpointLoaderSimple": {
+                "required": {"ckpt_name": (["m.safetensors", "other.safetensors"],)}
+            },
+            "MergedLoader": {"required": {"model": (["default.pt", "mine.pt"],)}},
+        },
+    )
+    workflow = {**WORKFLOW, "5": {"class_type": "MergedLoader", "inputs": {"model": "mine.pt"}}}
+    status, response = run(call(comfy, "/deadline/bundle", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, response
+    references = yaml.safe_load(
+        (Path(response["job_bundle"]) / "asset_references.yaml").read_text()
+    )["assetReferences"]["inputs"]["filenames"]
+    assert str(inputs / "mine.pt") in references
+    assert str(inputs / "m.safetensors") not in references
+    assert str(comfy.tmp_path / "models" / "checkpoints" / "m.safetensors") in references
+    assert response["warnings"] == []
+
+
+def test_plan_attaches_a_model_file_beside_a_choice_that_a_link_leads_out_to(comfy, monkeypatch):
+    """
+    A node that lists the input folder, links unresolved, offers face.onnx and the file that a
+    link there leads out to. face.onnx is attached as an input file, so it gets no warning.
+    """
+    _checkpoint(comfy)
+    inputs = comfy.tmp_path / "input"
+    _files(inputs, "face.onnx")
+    _files(comfy.tmp_path / "elsewhere", "other.onnx")
+    _folder_link(inputs / "linked", comfy.tmp_path / "elsewhere")
+    _node_definitions(
+        monkeypatch,
+        {"RecursiveInputLoader": {"required": {"model": (["face.onnx", "linked/other.onnx"],)}}},
+    )
+    workflow = {
+        **WORKFLOW,
+        "5": {"class_type": "RecursiveInputLoader", "inputs": {"model": "face.onnx"}},
+    }
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["attachments"]["filenames"] == [str(inputs / "face.onnx")]
+    assert plan["warnings"] == []
+
+
+def _image_receiver(comfy, monkeypatch) -> dict:
+    """
+    Impact's ImageReceiver, which lists every file in the input folder: face.onnx and fox.png.
+    models/onnx has face.onnx too. Returns the workflow.
+    """
+    _checkpoint(comfy)
+    _files(comfy.tmp_path / "input", "face.onnx", "fox.png")
+    _files(comfy.tmp_path / "models" / "onnx", "face.onnx")
+    comfy.routes.folder_paths.folder_names_and_paths["onnx"] = (
+        [str(comfy.tmp_path / "models" / "onnx")],
+        {".onnx"},
+    )
+    _node_definitions(
+        monkeypatch,
+        {
+            "ImageReceiver": {
+                "required": {
+                    "image": (["face.onnx", "fox.png"],),
+                    "link_id": ("INT", {"default": 0}),
+                }
+            }
+        },
+    )
+    return {
+        **WORKFLOW,
+        "5": {"class_type": "ImageReceiver", "inputs": {"image": "face.onnx", "link_id": 0}},
+    }
+
+
+@pytest.mark.parametrize("template", ["supplied", "without ModelDirectory"])
+def test_plan_attaches_a_model_file_that_a_node_lists_from_the_input_folder_beside_images(
+    comfy, monkeypatch, template
+):
+    """
+    The node's only model file is in a model folder too, but its images show that it lists the
+    input folder. The worker's node reads the input copy, so that's attached, with no warning
+    about face.onnx, whatever the template.
+    """
+    if template != "supplied":
+        _without_model_directory(comfy, monkeypatch)
+    workflow = _image_receiver(comfy, monkeypatch)
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["attachments"]["filenames"] == [str(comfy.tmp_path / "input" / "face.onnx")]
+    assert not any("face.onnx" in warning for warning in plan["warnings"])
+
+
+def test_bundles_attach_a_model_file_that_a_node_lists_from_the_input_folder_beside_images(
+    comfy, monkeypatch
+):
+    """Without the panel's list, the bundle attaches the input copy as the plan does."""
+    workflow = _image_receiver(comfy, monkeypatch)
+    status, response = run(call(comfy, "/deadline/bundle", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, response
+    references = yaml.safe_load(
+        (Path(response["job_bundle"]) / "asset_references.yaml").read_text()
+    )["assetReferences"]["inputs"]["filenames"]
+    assert str(comfy.tmp_path / "input" / "face.onnx") in references
+    assert response["warnings"] == []
+
+
+def test_plan_attaches_an_input_file_that_a_model_folder_has_only_by_its_base_name(
+    comfy, monkeypatch
+):
+    """
+    models/onnx has face.onnx, but the node lists faces/face.onnx, and model discovery attaches
+    only onnx/faces/face.onnx. So the input copy is attached, with no advice to put the model in
+    a model folder.
+    """
+    _checkpoint(comfy)
+    inputs = comfy.tmp_path / "input"
+    _files(inputs, "faces/face.onnx")
+    _files(comfy.tmp_path / "models" / "onnx", "face.onnx")
+    comfy.routes.folder_paths.folder_names_and_paths["onnx"] = (
+        [str(comfy.tmp_path / "models" / "onnx")],
+        {".onnx"},
+    )
+    _node_definitions(monkeypatch, {"FaceLoader": {"required": {"model": (["faces/face.onnx"],)}}})
+    workflow = {
+        **WORKFLOW,
+        "5": {"class_type": "FaceLoader", "inputs": {"model": "faces/face.onnx"}},
+    }
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["attachments"]["filenames"] == [str(inputs / "faces" / "face.onnx")]
+    assert [model["id"] for model in plan["localModels"]] == ["checkpoints/m.safetensors"]
+    assert plan["warnings"] == []
+
+
+def test_plan_warns_once_about_a_model_file_that_a_link_leads_out_to(comfy, monkeypatch):
+    """
+    The input scan's warning says why the file isn't attached. The input folder isn't a folder
+    that the node lists models from, so there's no warning that it isn't a model folder.
+    """
+    _checkpoint(comfy)
+    _files(comfy.tmp_path / "elsewhere", "face.onnx")
+    (comfy.tmp_path / "input").mkdir(parents=True, exist_ok=True)
+    _folder_link(comfy.tmp_path / "input" / "linked", comfy.tmp_path / "elsewhere")
+    _node_definitions(
+        monkeypatch,
+        {
+            "ImageReceiver": {
+                "required": {
+                    "image": (["linked/face.onnx"],),
+                    "link_id": ("INT", {"default": 0}),
+                }
+            }
+        },
+    )
+    workflow = {
+        **WORKFLOW,
+        "5": {"class_type": "ImageReceiver", "inputs": {"image": "linked/face.onnx", "link_id": 0}},
+    }
+    status, plan = run(call(comfy, "/deadline/plan", {"workflow": workflow, "name": "fox"}))
+    assert status == 200, plan
+    assert plan["attachments"]["filenames"] == []
+    assert plan["warnings"] == [
+        (
+            "Node 5 loads 'linked/face.onnx', which links outside ComfyUI's input folder, so it "
+            "isn't attached. Add it with Add files… if the job needs it."
         )
     ]
 

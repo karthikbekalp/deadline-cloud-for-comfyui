@@ -72,6 +72,14 @@ The warnings are under **Job name** in the panel. The popover says how many ther
   model that isn't in ComfyUI's model folders on this machine. Put the model in the right folder
   in ComfyUI's `models` folder, such as `models/diffusion_models` or `models/vae`, and click
   **Read the workflow again**. Otherwise, the job fails unless the workers already have it.
+  A model that the workflow names only as one of a node's own choices, such as DWPose
+  Estimator's `yolox_l.onnx`, gets no warning when no model folder has it and the node doesn't
+  list it from another folder in `models`: the submitter takes it that the node's pack downloads
+  it on the worker. See [Models](attachments.md#models).
+- "… won't be attached, since it's in …, which isn't one of ComfyUI's model folders …": a node
+  lists its models from a folder that ComfyUI doesn't register as a type of model folder, such
+  as comfy_mtb's `models/face_restore`. The job can't attach those models, so it fails unless
+  the workers already have them in that folder.
 - "Not attaching …", or "… won't be attached, since you removed it under Attachments …": you
   removed the model under **Advanced settings > Attachments**. **Add back** attaches it again.
 - "… won't be attached, since it couldn't be copied into the job bundle …": the model is on this

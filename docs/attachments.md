@@ -3,8 +3,10 @@
 The submitter finds the input files, models and custom node packs the workflow uses, and
 attaches them to the job as
 [job attachments](https://docs.aws.amazon.com/deadline-cloud/latest/userguide/storage-job-attachments.html)
-from this machine. The job doesn't download models or custom nodes from the internet. Anyone who
-can use the queue can read them: see [What the job shares](security.md#what-the-job-shares).
+from this machine. The job doesn't download models or custom nodes from the internet, though a
+node can download its own models on the worker when it runs: see [Models](#models). Anyone who
+can use the queue can read the attachments: see
+[What the job shares](security.md#what-the-job-shares).
 
 Check and change what the job attaches under
 [Advanced settings > Attachments](panel.md#attachments) in the panel. For the panel's warnings
@@ -25,9 +27,9 @@ about what it can't attach, see
 The submitter reads only the inputs that ComfyUI's node definitions mark as files, such as
 **Load Image**'s image, **Load Video**'s file and **Load Audio**'s audio, and the folder that a
 folder loader reads, such as **Load Image (from Folder)**. It attaches the files they name in
-ComfyUI's input directory, or, with `[output]` or `[temp]`, in its output or temp directory. Text
-in other inputs, such as a prompt, never attaches an input file. A prompt can name an
-[embedding](#embeddings), which is attached as a model.
+ComfyUI's input directory, or, with `[output]` or `[temp]`, in its output or temp directory,
+whatever their extension. Text in other inputs, such as a prompt, never attaches an input file. A
+prompt can name an [embedding](#embeddings), which is attached as a model.
 
 - A folder loader's folder is attached as the files in it. A folder with more than 10,000 files
   isn't attached, and neither is any folder once the workflow's folders hold more than 50,000
@@ -86,9 +88,52 @@ off there isn't loaded, so it isn't attached and gets no warning. A URL that a n
 model from isn't attached and gets no warning: the node downloads it on the worker. A prompt isn't
 a model name either, even when it ends with one.
 
+A model's file name ends with `.safetensors`, `.ckpt`, `.pt`, `.pt2`, `.pth`, `.bin`, `.pkl`,
+`.sft`, `.gguf` or `.onnx`. So the ONNX models that Impact Pack's **ONNXDetectorProvider** lists
+from its `onnx` folder, such as `yolov8n-face-lindevs.onnx`, are attached as other models are. A
+model file that a node loads from ComfyUI's input folder, such as a `.onnx` file uploaded through a
+file input, or one of the input folder's files that a node lists, is attached as an
+[input file](#input-files) instead, and gets no model warning. A loader that lists a model folder,
+such as **Load Checkpoint**, loads its model from there, so a copy of the model in the input
+folder isn't attached. When a model folder has a node's choice, and so does the input folder, the
+submitter takes it that the node lists the input folder only when the input folder has every
+model file that the input offers, and either a model folder doesn't have them all by the same
+names, or the input folder has another of its choices that isn't a model file, such as an image.
+
 A model that isn't in ComfyUI's model folders on this machine isn't attached, and the job fails
 unless the workers already have it. Workers can have models on shared storage through a
 [custom job template](configuration.md#custom-job-templates) that sets `ExtraModelPathsConfig`.
+
+Some nodes offer a fixed list of model names, and their pack downloads the one the workflow
+chooses when the node runs. controlnet_aux's **DWPose Estimator** offers `yolox_l.onnx` and
+`dw-ll_ucoco_384_bs5.torchscript.pt`, among others, and downloads them into its own `ckpts`
+folder. The SAM2 loader offers `sam2_hiera_small.safetensors` and 7 others, and downloads them into
+`models/sam2`, which isn't one of ComfyUI's model folders. The job doesn't attach such a model, and
+on the worker the pack downloads it, which needs internet access there.
+
+The submitter can't tell whether a node downloads a model. It doesn't warn about one that the
+workflow names only as one of a node's own choices, when neither of these has it:
+
+- one of ComfyUI's model folders on this machine, by its name or by its name without its
+  leading folders, such as `face_yolov8m.pt` for `bbox/face_yolov8m.pt`;
+- a folder in `models` that isn't a model folder, which the node could list it from. The node
+  lists the folder when it has the model and every other model file that the same input offers.
+
+A node's choice that's in ComfyUI's input folder is attached as an input file instead, unless it's
+a copy of a model folder's model, as above. One that a link leads out of the input folder to isn't
+attached, and gets the warning about that link instead.
+
+So a node that offers fixed names and expects you to put the file somewhere yourself, rather
+than downloading it, gets no warning either, and the job fails on the worker if it doesn't have
+the file.
+
+When one of ComfyUI's model folders on this machine has the model, it's attached as any other
+model is, or, when the folder has it only by its name without its leading folders, it gets the
+usual warning. A loader that lists a model folder, such as **Load Checkpoint**, offers only the
+files in it, so a model this machine doesn't have still gets a warning. A node that lists a
+folder in `models` that isn't a model folder, such as comfy_mtb's face restoration loader with
+`models/face_restore`, gets a warning that names the folder, since the job can't attach its
+models.
 
 ### Embeddings
 
