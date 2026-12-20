@@ -83,7 +83,8 @@ defaults:
   [Custom nodes that the workers already have](attachments.md#custom-nodes-that-the-workers-already-have).
 - `ComfyUIArgs`: extra command line arguments for the ComfyUI server, such as `--lowvram`. Options
   that enable CORS or TLS, serve or download another front end, move the user or temp directory or
-  the database, add an extra model paths file, or enable ComfyUI-Manager are refused.
+  the database, add an extra model paths file, or enable ComfyUI-Manager are refused, and so is a
+  custom node name in `--whitelist-custom-nodes` that starts with `-`.
 
 The panel shows the template's other visible parameters under
 **Advanced settings > Job parameters**, and its host requirements under

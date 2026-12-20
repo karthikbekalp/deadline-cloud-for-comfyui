@@ -31,6 +31,14 @@ from openjd.model import SymbolTable, decode_job_template
 
 from deadline.comfyui_submitter import submit, tasks
 
+from .test_prompt_worker_watch import (
+    COMFYUI_MAIN,
+    NO_ONNXRUNTIME,
+    PACKS,
+    STOPPED,
+    WATCH,
+    watch_source,
+)
 from .test_tasks import (
     LOADER,
     LONG_FIELDS,
@@ -102,13 +110,13 @@ def server_log_reader() -> str | None:
 COMFYUI_LOG = Path("ComfyUI", "user", "comfyui_8188.log")
 
 
-def comfyui_log(session: Path, logged_before: bytes = b"") -> Path:
+def comfyui_log(session: Path, logged_before: bytes = b"", port: int = 8188) -> Path:
     """
-    Sets up a session as the server environment leaves it: a ComfyUI log that holds
+    Sets up a session as the server environment leaves it: the log of ComfyUI on port, which holds
     logged_before, which the server environment already showed, and the session's copy of the
     ServerLog file, which reads on from there.
     """
-    log = session / COMFYUI_LOG
+    log = session / COMFYUI_LOG.with_name(f"comfyui_{port}.log")
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_bytes(logged_before)
     reader = server_log_reader()
@@ -164,6 +172,7 @@ def task_command(
     stream: bool = False,
     lingering_child: str | None = None,
     patches: dict[str, str] | None = None,
+    log_port: int = 8188,
 ) -> tuple[list[str], dict[str, str]]:
     """
     The command and environment that run the task script with the task's values, by task
@@ -173,7 +182,9 @@ def task_command(
     by node ID. mode changes what it does: "no-envelope" prints no envelope, "hang" never
     finishes the run, "progress-hang" reports progress and then never finishes, and
     "preview-hang" never finishes printing the workflow. Those that never finish write their
-    process ID to comfy.pid. input_dir is the job's mapped input directory.
+    process ID to comfy.pid. "server" runs the workflow on the stand-in ComfyUI that
+    run_enter(comfyui=...) started on port, as comfy run --wait does. input_dir is the job's mapped
+    input directory.
 
     With logged_before, the session starts with a ComfyUI log that holds it, which the server
     environment showed, as comfyui_log() sets it up. Without it, the task runs in the session
@@ -185,7 +196,8 @@ def task_command(
     With lingering_child, the stand-in's comfy run starts a process that outlives it, with its
     stdout and stderr, and writes its process ID to child.pid. The process prints
     lingering_child, when it isn't empty, to stderr every 0.1 s, for 60 s. end_child() stops it.
-    patches adds code to the task script, before the text it's keyed by.
+    patches adds code to the task script, before the text it's keyed by. log_port is the port
+    of the ComfyUI whose log the session has.
     """
     for name in ("bin", output_dir_name, "run"):
         (tmp_path / name).mkdir(exist_ok=True)
@@ -195,8 +207,8 @@ def task_command(
     workflow_file = tmp_path / "workflow_api.json"
     workflow_file.write_text(json.dumps(workflow))
     if logged_before is not None:
-        comfyui_log(tmp_path, logged_before)
-    log = tmp_path / COMFYUI_LOG
+        comfyui_log(tmp_path, logged_before, port=log_port)
+    log = tmp_path / COMFYUI_LOG.with_name(f"comfyui_{log_port}.log")
     first_line = (server_log or b"").split(b"\n")[0].decode("utf-8", "replace")
     ran = tmp_path / "ran.json"
     stand_in = tmp_path / "comfy.py"
@@ -239,6 +251,36 @@ def task_command(
             hang()
         elif "--print-prompt" in args:
             emit({{"type": "prompt_preview", "prompt": workflow}})
+            emit({{"type": "envelope", "ok": True, "data": {{"prompt": workflow}}}})
+        elif {mode!r} == "server":
+            # comfy run --wait with test_prompt_worker_watch.py's stand-in ComfyUI: it sends the
+            # prompt, and waits for its result for at most --timeout seconds without a word. When
+            # ComfyUI closes the connection first, it fails as comfy-cli 1.32 does.
+            import socket
+            answer = b""
+            try:
+                with socket.create_connection(
+                    ("127.0.0.1", int(args[args.index("--port") + 1])),
+                    timeout=float(args[args.index("--timeout") + 1]),
+                ) as connection:
+                    connection.sendall(b"prompt\\n")
+                    while chunk := connection.recv(1024):
+                        answer += chunk
+            except TimeoutError:
+                emit({{"type": "envelope", "ok": False, "error": {{
+                    "code": "ws_timeout", "message": "WebSocket timed out",
+                }}}})
+                sys.exit(1)
+            except ConnectionResetError:
+                pass
+            if answer != b"executed\\n":
+                emit({{"type": "envelope", "ok": False, "error": {{
+                    "code": "ws_disconnected",
+                    "message": "Lost connection to ComfyUI server while job p-1 was running: "
+                    "Connection to remote host was lost.",
+                }}}})
+                sys.exit(1)
+            open({str(tmp_path / output_dir_name / output_name)!r}, "w").write("x")
             emit({{"type": "envelope", "ok": True, "data": {{"prompt": workflow}}}})
         elif {mode!r} == "hang":
             log_to_comfyui()
@@ -682,6 +724,9 @@ def run_enter(
     ready: bool = True,
     launch_exit_code: int = 0,
     server_log_argument: bool = True,
+    watch_argument: bool = True,
+    comfyui: str | None = None,
+    comfyui_packs: Path | None = None,
     **parameters: str,
 ) -> tuple[subprocess.CompletedProcess, list[str]]:
     """
@@ -690,11 +735,22 @@ def run_enter(
     logs says where the log is, with log_source as the kind of log it found. comfy launch exits
     with launch_exit_code, as it does when ComfyUI stops before it's ready. Without ready,
     ComfyUI never answers. Without server_log_argument, the Enter action gets the arguments of a
-    template from before the ServerLog file.
+    template from before the ServerLog file, and without watch_argument, of one from before the
+    PromptWorkerWatch file.
+
+    With comfyui, comfy launch starts test_prompt_worker_watch.py's stand-in ComfyUI in the
+    background, on the launch's port, with its output in ComfyUI's log, as comfy launch does, and
+    comfy logs shows that log. Its node does what comfyui says. It loads the custom nodes in the
+    launch's base directory, then those in comfyui_packs. stop_comfyui() stops it.
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     calls = tmp_path / "launch_calls.jsonl"
+    main = tmp_path / "ComfyUI" / "main.py"
+    if comfyui is not None:
+        main.parent.mkdir(parents=True, exist_ok=True)
+        main.write_text(COMFYUI_MAIN, encoding="utf-8")
+    packs = [str(comfyui_packs)] if comfyui_packs is not None else []
     stand_in = tmp_path / "comfy.py"
     stand_in.write_text(textwrap.dedent(f"""\
         import json, os, sys
@@ -705,16 +761,41 @@ def run_enter(
         port = ports[-1] if ports else ""
         log = os.path.join({str(tmp_path / "ComfyUI" / "user")!r}, f"comfyui_{{port}}.log")
         server_log = {server_log!r}
+        # What the stand-in ComfyUI's node does, when comfy launch starts it.
+        comfyui = {comfyui!r}
         if "logs" in sys.argv:
             data = {{"lines": [{log_output!r}]}}
-            if server_log is not None:
+            if server_log is not None or comfyui is not None:
                 data.update(path=log, source={log_source!r})
+            if comfyui is not None:
+                with open(log, encoding="utf-8", errors="replace") as f:
+                    data["lines"] = f.readlines()
             print(json.dumps({{"type": "envelope", "ok": True, "data": data}}))
         elif "launch" in sys.argv:
             if server_log is not None:
                 os.makedirs(os.path.dirname(log), exist_ok=True)
                 with open(log, "wb") as f:
                     f.write(server_log)
+            if comfyui is not None:
+                import subprocess, time
+                base = sys.argv[sys.argv.index("--base-directory") + 1]
+                ready = {str(tmp_path / "comfyui.port")!r}
+                os.makedirs(os.path.dirname(log), exist_ok=True)
+                with open(log, "wb") as output:
+                    server = subprocess.Popen(
+                        [
+                            sys.executable, "-I", {str(main)!r}, ready, port, comfyui,
+                            os.path.join(base, "custom_nodes"), *{packs!r},
+                        ],
+                        cwd={str(main.parent)!r},
+                        stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                    )
+                with open({str(tmp_path / "comfyui.pid")!r}, "w") as f:
+                    f.write(str(server.pid))
+                # comfy launch --background returns once ComfyUI is ready.
+                deadline = time.monotonic() + 30
+                while not os.path.exists(ready) and server.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
             print({launch_output!r})
             sys.exit({launch_exit_code!r})
         elif "stop" in sys.argv:
@@ -738,12 +819,14 @@ def run_enter(
     files = tmp_path / "files"
     files.mkdir(exist_ok=True)
     arguments = []
-    for name, data in (
-        ("CheckRequirements", _environment_file("CheckRequirements")),
-        ("ServerLog", server_log_reader() or ""),
+    # A template passes them in this order, and an older one, the first ones.
+    for name, data, passed in (
+        ("CheckRequirements", _environment_file("CheckRequirements"), True),
+        ("ServerLog", server_log_reader() or "", server_log_argument),
+        ("PromptWorkerWatch", watch_source(), watch_argument),
     ):
-        if name == "ServerLog" and not server_log_argument:
-            continue
+        if not passed or data is None:
+            break
         (files / name).write_text(data, encoding="utf-8")
         arguments.append(str(files / name))
     result = subprocess.run(
@@ -1071,17 +1154,19 @@ def test_exit_prefixes_stop_output_and_preserves_its_exit_code(tmp_path, exit_co
     [exit_file] = [
         file for file in environment["script"]["embeddedFiles"] if file["name"] == "Exit"
     ]
-    result = subprocess.run(
-        ["bash", "-c", exit_file["data"]],
-        env={
-            **os.environ,
-            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
-            "COMFYUI_PORT": "8188",
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    # A ComfyUI that comfy stop didn't stop still takes connections on its port.
+    with socket.create_server(("127.0.0.1", 0)) as comfyui:
+        result = subprocess.run(
+            ["bash", "-c", exit_file["data"]],
+            env={
+                **os.environ,
+                "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+                "COMFYUI_PORT": str(comfyui.getsockname()[1]),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     assert result.returncode == exit_code
     assert not result.stderr
     assert_bounded_diagnostics(result.stdout)
@@ -2399,23 +2484,34 @@ def test_issue18_comfyuis_log_reaches_the_task_log_while_the_workflow_runs(tmp_p
 
 def test_issue18_each_action_shows_what_comfyui_logged_since_the_last_one(tmp_path):
     """The server environment showed ComfyUI's start-up. Each task shows what ComfyUI logged
-    after the last task, and the Exit script the rest, so each line shows once."""
+    after the last task, and the Exit script the rest, so each line shows once. ComfyUI still
+    takes connections on its port when the Exit script starts."""
     startup = b"[Impact Subpack] ultralytics_bbox: /models/ultralytics/bbox\n"
-    code, first, _ = run_task(
-        tmp_path, _prompt("fox"), logged_before=startup, server_log=b"first task\n"
-    )
-    assert code == 0, first
-    assert comfyui_lines(first) == ["first task"]
-    code, second, _ = run_task(
-        tmp_path, _prompt("fox"), output_name="second.png", server_log=b"second task\n"
-    )
-    assert code == 0, second
-    assert comfyui_lines(second) == ["second task"]
-    log = tmp_path / COMFYUI_LOG
-    with log.open("ab") as f:
-        f.write(b"after the last task\n")
-    size = log.stat().st_size
-    result = run_exit(tmp_path)
+    with socket.create_server(("127.0.0.1", 0)) as comfyui:
+        port = comfyui.getsockname()[1]
+        code, first, _ = run_task(
+            tmp_path,
+            _prompt("fox"),
+            logged_before=startup,
+            server_log=b"first task\n",
+            log_port=port,
+        )
+        assert code == 0, first
+        assert comfyui_lines(first) == ["first task"]
+        code, second, _ = run_task(
+            tmp_path,
+            _prompt("fox"),
+            output_name="second.png",
+            server_log=b"second task\n",
+            log_port=port,
+        )
+        assert code == 0, second
+        assert comfyui_lines(second) == ["second task"]
+        log = tmp_path / COMFYUI_LOG.with_name(f"comfyui_{port}.log")
+        with log.open("ab") as f:
+            f.write(b"after the last task\n")
+        size = log.stat().st_size
+        result = run_exit(tmp_path, port=port)
     assert result.returncode == 0, result.stdout + result.stderr
     assert comfyui_lines(result.stdout) == ["after the last task"]
     saved = json.loads((tmp_path / "comfyui-server-log.json").read_text(encoding="utf-8"))
@@ -2733,16 +2829,25 @@ def test_issue27_a_worker_whose_locale_isnt_utf8_still_shows_comfy_runs_output(t
 
 
 def run_exit(
-    session: Path, stop_exit_code: int = 0, stop_log: str = ""
+    session: Path,
+    stop_exit_code: int = 0,
+    stop_log: str = "",
+    port: int = 8188,
+    stop_output: str = "stopped",
+    stop_command: str = "",
 ) -> subprocess.CompletedProcess:
-    """Runs the server environment's Exit script, with a stand-in comfy stop, within its 120 s
-    timeout. ComfyUI logs stop_log as it stops."""
+    """Runs the server environment's Exit script for ComfyUI on port, with a stand-in comfy stop
+    that runs the shell command stop_command, prints stop_output and exits with stop_exit_code,
+    within the action's 120 s timeout. ComfyUI logs stop_log as it stops. A ComfyUI that's still
+    running takes connections on its port: the test holds it open."""
     bin_dir = session / "exit-bin"
     bin_dir.mkdir(exist_ok=True)
     comfy = bin_dir / "comfy"
-    log = shlex.quote((session / COMFYUI_LOG).as_posix())
+    log = shlex.quote((session / COMFYUI_LOG.with_name(f"comfyui_{port}.log")).as_posix())
     logs = f"printf %s {shlex.quote(stop_log)} >> {log}\n" if stop_log else ""
-    comfy.write_text(f"#!/bin/sh\necho stopped\n{logs}exit {stop_exit_code}\n")
+    comfy.write_text(
+        f"#!/bin/sh\n{stop_command}\necho {shlex.quote(stop_output)}\n{logs}exit {stop_exit_code}\n"
+    )
     comfy.chmod(0o755)
     if not (bin_dir / "python").exists():
         (bin_dir / "python").symlink_to(sys.executable)
@@ -2751,7 +2856,7 @@ def run_exit(
         env={
             **os.environ,
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-            "COMFYUI_PORT": "8188",
+            "COMFYUI_PORT": str(port),
             "COMFYUI_SESSION_DIR": str(session),
             "COMFYUI_LOCATION": str(session / COMFYUI_LOG.parent.parent),
         },
@@ -2766,12 +2871,15 @@ def run_exit(
 @pytest.mark.parametrize("exit_code", [0, 1])
 def test_issue18_exit_shows_the_rest_of_comfyuis_log_before_it_stops_comfyui(tmp_path, exit_code):
     """Once ComfyUI is stopped, it shows what ComfyUI logged as it stopped, then removes the log.
-    A comfy stop that fails leaves it, as ComfyUI might still be running."""
-    log = comfyui_log(tmp_path, b"shown by the last task\n")
-    with log.open("ab") as f:
-        f.write(b"\x1b[32m[INFO]\x1b[0m after the last task\nopenjd_env: LOG=1\n")
-    result = run_exit(tmp_path, exit_code, stop_log="Stopping the pack's worker\n")
-    assert result.returncode == exit_code
+    A comfy stop that fails, while ComfyUI still takes connections on its port, leaves it, as
+    ComfyUI is still running."""
+    with socket.create_server(("127.0.0.1", 0)) as comfyui:
+        port = comfyui.getsockname()[1]
+        log = comfyui_log(tmp_path, b"shown by the last task\n", port=port)
+        with log.open("ab") as f:
+            f.write(b"\x1b[32m[INFO]\x1b[0m after the last task\nopenjd_env: LOG=1\n")
+        result = run_exit(tmp_path, exit_code, stop_log="Stopping the pack's worker\n", port=port)
+    assert result.returncode == exit_code, result.stdout + result.stderr
     assert result.stdout.splitlines() == [
         "comfyui: [INFO] after the last task",
         "comfyui: openjd_env: LOG=1",
@@ -2784,10 +2892,12 @@ def test_issue18_exit_shows_the_rest_of_comfyuis_log_before_it_stops_comfyui(tmp
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Windows has no FIFOs")
 def test_issue18_exit_stops_comfyui_when_a_fifo_is_in_place_of_its_log(tmp_path):
     """Opening a FIFO that nothing writes to waits for a writer, until the action's timeout."""
-    comfyui_log(tmp_path)
-    (tmp_path / COMFYUI_LOG).unlink()
-    os.mkfifo(tmp_path / COMFYUI_LOG)  # type: ignore[attr-defined]
-    result = run_exit(tmp_path)
+    with socket.create_server(("127.0.0.1", 0)) as comfyui:
+        port = comfyui.getsockname()[1]
+        log = comfyui_log(tmp_path, port=port)
+        log.unlink()
+        os.mkfifo(log)  # type: ignore[attr-defined]
+        result = run_exit(tmp_path, port=port)
     assert result.returncode == 0
     # Before and after comfy stop.
     [error, stopped, again] = result.stdout.splitlines()
@@ -2795,13 +2905,14 @@ def test_issue18_exit_stops_comfyui_when_a_fifo_is_in_place_of_its_log(tmp_path)
     assert stopped == "comfy: stopped"
     assert again == error
     # Only a file is removed.
-    assert stat.S_ISFIFO((tmp_path / COMFYUI_LOG).lstat().st_mode)
+    assert stat.S_ISFIFO(log.lstat().st_mode)
 
 
 def test_issue18_exit_stops_comfyui_when_the_log_cant_be_read(tmp_path):
-    comfyui_log(tmp_path)
-    (tmp_path / COMFYUI_LOG).unlink()
-    result = run_exit(tmp_path)
+    with socket.create_server(("127.0.0.1", 0)) as comfyui:
+        port = comfyui.getsockname()[1]
+        comfyui_log(tmp_path, port=port).unlink()
+        result = run_exit(tmp_path, port=port)
     assert result.returncode == 0
     # Before and after comfy stop.
     [error, stopped, again] = result.stdout.splitlines()
@@ -2926,3 +3037,356 @@ def test_issue18_enter_shows_only_the_log_of_comfyui_on_its_port(tmp_path):
     assert "another server's log" not in result.stdout
     assert "comfy logs didn't say where the log of ComfyUI on port" in result.stdout
     assert not (tmp_path / "comfyui-server-log.json").exists()
+
+
+def stop_comfyui(tmp_path: Path) -> None:
+    """Stops the stand-in ComfyUI that run_enter(comfyui=...) started, if it's still running."""
+    pid = tmp_path / "comfyui.pid"
+    if pid.exists():
+        try:
+            os.kill(int(pid.read_text()), signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def serving(port: int) -> bool:
+    """Whether ComfyUI still takes connections on its port."""
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=5).close()
+        return True
+    except OSError:
+        return False
+
+
+def comfyui_port(entered: subprocess.CompletedProcess) -> int:
+    """The port of the ComfyUI that the Enter script started, which it gives the session's tasks."""
+    found = re.search(r"^openjd_env: COMFYUI_PORT=(\d+)$", entered.stdout, re.MULTILINE)
+    assert found, entered.stdout + entered.stderr
+    return int(found[1])
+
+
+def comfyuis_custom_nodes(args: list[str]) -> argparse.Namespace:
+    """The launch's custom node options, as ComfyUI's parser reads them (cli_args.py:220-221)."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--disable-all-custom-nodes", action="store_true")
+    parser.add_argument("--whitelist-custom-nodes", type=str, nargs="+", default=[])
+    parsed, _ = parser.parse_known_args(args[args.index("--") + 1 :])
+    return parsed
+
+
+def test_issue24_enter_puts_the_prompt_worker_watch_in_comfyuis_custom_nodes(tmp_path):
+    """ComfyUI loads its base directory's custom_nodes before the packs' folders, and all of them
+    before it starts its prompt worker."""
+    result, args = run_enter(tmp_path, OutputDir=str(tmp_path / "out"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    custom_nodes = Path(args[args.index("--base-directory") + 1], "custom_nodes")
+    assert (custom_nodes / WATCH).read_text(encoding="utf-8") == watch_source()
+    # ComfyUI loads every custom node, the watch too, so the launch is as it was.
+    assert comfyuis_custom_nodes(args).whitelist_custom_nodes == []
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "allowed"),
+    [
+        ("--disable-all-custom-nodes", [WATCH]),
+        (
+            "--disable-all-custom-nodes --whitelist-custom-nodes ComfyUI_essentials rgthree-comfy",
+            [WATCH, "ComfyUI_essentials", "rgthree-comfy"],
+        ),
+        (
+            "--whitelist-custom-nodes=ComfyUI_essentials --lowvram --disable-all",
+            [WATCH, "ComfyUI_essentials"],
+        ),
+        # Without --disable-all-custom-nodes, --whitelist-custom-nodes does nothing, and the
+        # watch loads.
+        ("--whitelist-custom-nodes ComfyUI_essentials", ["ComfyUI_essentials"]),
+    ],
+)
+def test_issue24_comfyui_loads_the_watch_when_the_extra_arguments_disable_custom_nodes(
+    tmp_path, extra_args, allowed
+):
+    """With --disable-all-custom-nodes, ComfyUI loads only the custom nodes that its last
+    --whitelist-custom-nodes names, by their names in a custom_nodes folder."""
+    result, args = run_enter(tmp_path, OutputDir=str(tmp_path / "out"), ComfyUIArgs=extra_args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    parsed = comfyuis_custom_nodes(args)
+    assert parsed.disable_all_custom_nodes == ("--disable-all" in extra_args)
+    assert parsed.whitelist_custom_nodes == allowed
+    # The extra arguments are passed as they are.
+    start = args.index("--") + 1
+    assert args[start : start + len(shlex.split(extra_args))] == shlex.split(extra_args)
+
+
+def test_issue24_enter_runs_without_the_watch_from_an_older_template(tmp_path):
+    """A custom job template made from one before the watch passes the Enter script only the
+    CheckRequirements and ServerLog files."""
+    result, args = run_enter(
+        tmp_path,
+        OutputDir=str(tmp_path / "out"),
+        ComfyUIArgs="--disable-all-custom-nodes",
+        watch_argument=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (tmp_path / "comfyui" / "custom_nodes" / WATCH).exists()
+    assert comfyuis_custom_nodes(args).whitelist_custom_nodes == []
+
+
+def test_issue24_a_dead_prompt_worker_fails_the_task_before_the_workflow_timeout(tmp_path):
+    """
+    essentials' rembg calls sys.exit(1) in a node when it can't import onnxruntime, which ends
+    ComfyUI's prompt worker. The Enter script launches the stand-in ComfyUI, which loads the watch
+    from where the script put it. The task's comfy run waits as comfy-cli does, until ComfyUI
+    answers or closes the connection, and at most the Workflow Timeout. Then the session's Exit
+    script finds that ComfyUI has already stopped.
+    """
+    try:
+        entered, _ = run_enter(tmp_path, OutputDir=str(tmp_path / "out"), comfyui="exit")
+        assert entered.returncode == 0, entered.stdout + entered.stderr
+        port = comfyui_port(entered)
+        started = time.monotonic()
+        code, output, _ = run_task(
+            tmp_path, _prompt("fox"), mode="server", port=port, workflow_timeout=20
+        )
+        took = time.monotonic() - started
+        # ComfyUI has stopped, so the worker's GPU is free.
+        stopped = not serving(port)
+        # comfy stop would find nothing listening on the port, and fail, as comfy-cli does.
+        exited = run_exit(
+            tmp_path, 1, port=port, stop_output=f"Nothing is listening on port {port}."
+        )
+    finally:
+        stop_comfyui(tmp_path)
+    assert exited.returncode == 0, exited.stdout + exited.stderr
+    assert "ComfyUI had already stopped." in exited.stdout.splitlines()
+    assert "Nothing is listening" not in exited.stdout
+    assert not (tmp_path / COMFYUI_LOG.with_name(f"comfyui_{port}.log")).exists()
+    assert code == 1, output
+    assert took < 10, f"The task waited {took:.0f} s for a prompt that couldn't run."
+    assert "didn't finish within the Workflow Timeout" not in output, output
+    assert stopped
+    # Why, in ComfyUI's log, above the task's failure.
+    shown = comfyui_lines(output)
+    assert NO_ONNXRUNTIME in shown, output
+    assert STOPPED + "SystemExit: 1" in shown, output
+    assert shown[-1] == "SystemExit: 1", output
+    assert output.index(STOPPED) < output.index("openjd_fail: comfy run failed: ws_disconnected")
+    assert_bounded_diagnostics(output, failures=1)
+
+
+@pytest.mark.parametrize("pack", [None, "exit"])
+def test_issue24_comfyui_runs_the_sessions_tasks_while_its_prompt_worker_runs(tmp_path, pack):
+    """The watch leaves ComfyUI running for each workflow that its prompt worker runs, and when a
+    pack's thread calls sys.exit(1) as ComfyUI loads the pack."""
+    packs = None
+    if pack is not None:
+        packs = tmp_path / "packs"
+        packs.mkdir()
+        (packs / "a_pack.py").write_text(PACKS[pack], encoding="utf-8")
+    try:
+        entered, _ = run_enter(
+            tmp_path, OutputDir=str(tmp_path / "out"), comfyui="ok", comfyui_packs=packs
+        )
+        assert entered.returncode == 0, entered.stdout + entered.stderr
+        port = comfyui_port(entered)
+        outputs = []
+        for name in ("first.png", "second.png"):
+            code, output, _ = run_task(
+                tmp_path, _prompt("fox"), mode="server", port=port, output_name=name
+            )
+            assert code == 0, output
+            outputs.append(output)
+        still_serving = serving(port)
+    finally:
+        stop_comfyui(tmp_path)
+    assert still_serving
+    for output in outputs:
+        assert "comfyui: Prompt executed in 0.01 seconds" in output, output
+        assert "Finished the workflow" in output
+        assert STOPPED not in output
+    if pack is not None:
+        assert "comfyui: Deadline test: the pack's thread Thread-1 (watch_the_pack) ends" in (
+            entered.stdout
+        )
+    assert STOPPED not in entered.stdout
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        "--disable-all-custom-nodes --whitelist-custom-nodes",
+        "--disable-all-custom-nodes=yes",
+        # An ambiguous option, which older Pythons' argparse refuses by exiting.
+        "--disable-all-custom-nodes --=x",
+    ],
+)
+def test_issue24_extra_arguments_that_comfyui_refuses_are_passed_as_they_are(tmp_path, extra_args):
+    """ComfyUI refuses them as it starts, and logs why, as before."""
+    result, args = run_enter(tmp_path, OutputDir=str(tmp_path / "out"), ComfyUIArgs=extra_args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    start = args.index("--") + 1
+    assert args[start : start + len(extra_args.split())] == extra_args.split()
+    assert args.count("--whitelist-custom-nodes") == extra_args.count("--whitelist-custom-nodes")
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        *(
+            f"--disable-all-custom-nodes --whitelist-custom-nodes={option}"
+            for option in (
+                "--enable-cors-header",
+                "--enable-manager",
+                "--extra-model-paths-config=/shared/other.yaml",
+                "--front-end-root=/shared/site",
+                "--listen",
+            )
+        ),
+        # Without --disable-all-custom-nodes, nothing is passed on, but the rule is the same.
+        "--whitelist-custom-nodes=--listen",
+    ],
+)
+def test_issue24_a_custom_node_name_cant_be_an_option(tmp_path, extra_args):
+    """
+    With "=", --whitelist-custom-nodes takes a name that starts with "-". The launcher passes each
+    name on as an argument of its own, where ComfyUI would read it as an option that the refused
+    options' check never saw: --whitelist-custom-nodes=--listen would serve ComfyUI on every
+    interface. So the Enter script refuses it, and doesn't start ComfyUI.
+    """
+    result, args = run_enter(tmp_path, OutputDir=str(tmp_path / "out"), ComfyUIArgs=extra_args)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert (
+        "openjd_fail: Invalid Extra ComfyUI Arguments: a custom node that "
+        "--whitelist-custom-nodes names can't start with '-'"
+    ) in result.stdout.splitlines()
+    assert args == []
+
+
+def test_issue24_the_templates_values_come_after_the_watchs_custom_nodes(tmp_path):
+    """The watch's --whitelist-custom-nodes passes on the names that the extra arguments give,
+    so the template's required values come after it, last, as ComfyUI's parser uses an option's
+    last value."""
+    output = str(tmp_path / "out")
+    result, args = run_enter(
+        tmp_path,
+        OutputDir=output,
+        ComfyUIArgs=(
+            "--disable-all-custom-nodes --whitelist-custom-nodes ComfyUI_essentials "
+            "--listen 0.0.0.0 --port 1234 --output-directory /other --base-directory /other"
+        ),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    # As ComfyUI's parser reads them (cli_args.py), past the options it has that these don't.
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--listen", nargs="?", const="0.0.0.0,::")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--base-directory")
+    parser.add_argument("--input-directory")
+    parser.add_argument("--output-directory")
+    parser.add_argument("--log-stdout", action="store_true")
+    parser.add_argument("--disable-all-custom-nodes", action="store_true")
+    parser.add_argument("--whitelist-custom-nodes", nargs="+", default=[])
+    tail = args[args.index("--") + 1 :]
+    parsed, _ = parser.parse_known_args(tail)
+    assert parsed.listen == "127.0.0.1"
+    assert parsed.port == comfyui_port(result) != 1234
+    assert Path(parsed.base_directory) == tmp_path / "comfyui"
+    assert Path(parsed.input_directory) == tmp_path / "comfyui" / "input"
+    assert parsed.output_directory == output
+    assert parsed.log_stdout
+    assert parsed.whitelist_custom_nodes == [WATCH, "ComfyUI_essentials"]
+    last = len(tail) - 1 - tail[::-1].index("--whitelist-custom-nodes")
+    assert tail[last:] == [
+        "--whitelist-custom-nodes",
+        WATCH,
+        "ComfyUI_essentials",
+        "--listen",
+        "127.0.0.1",
+        "--port",
+        str(parsed.port),
+        "--base-directory",
+        parsed.base_directory,
+        "--input-directory",
+        parsed.input_directory,
+        "--output-directory",
+        output,
+        "--log-stdout",
+    ]
+
+
+def test_issue24_exit_succeeds_when_comfyui_has_already_stopped(tmp_path):
+    """The watch stops ComfyUI when its prompt worker stops, and then nothing listens on its port.
+    comfy stop would say so, and fail, so the Exit script doesn't run it. It shows the rest of
+    ComfyUI's log, removes it, and succeeds."""
+    with socket.create_server(("127.0.0.1", 0)) as was_comfyui:
+        port = was_comfyui.getsockname()[1]
+    log = comfyui_log(tmp_path, b"shown by the last task\n", port=port)
+    with log.open("ab") as f:
+        f.write(STOPPED.encode() + b"SystemExit: 1\n")
+    result = run_exit(tmp_path, 1, port=port, stop_output=f"Nothing is listening on port {port}.")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines() == [
+        "comfyui: " + STOPPED + "SystemExit: 1",
+        "ComfyUI had already stopped.",
+    ]
+    assert not log.exists()
+
+
+def test_issue24_exit_fails_when_comfy_stop_fails_after_comfyui_closes_its_port(tmp_path):
+    """
+    comfy stop can stop ComfyUI's server, which closes its port, and still fail, such as with
+    comfy-cli's stop_failed when a child process of ComfyUI's outlives it. ComfyUI might still be
+    running, then, so the Exit script fails, and keeps the log, as before the watch.
+    """
+    comfyui = socket.create_server(("127.0.0.1", 0))
+    port = comfyui.getsockname()[1]
+
+    def serve() -> None:
+        """Takes connections on ComfyUI's port until comfy stop says "stop", then closes it, and
+        only then the connection, so comfy stop finds the port closed."""
+        while True:
+            try:
+                connection, _ = comfyui.accept()
+            except OSError:
+                return
+            with connection:
+                try:
+                    stop = connection.recv(4) == b"stop"
+                except OSError:
+                    stop = False
+                if stop:
+                    comfyui.close()
+                    return
+
+    server = threading.Thread(target=serve, daemon=True)
+    server.start()
+    # The stand-in comfy stop's: ComfyUI's server stops, and closes its port.
+    stop_server = (
+        "import socket, sys\n"
+        "connection = socket.create_connection(('127.0.0.1', int(sys.argv[1])))\n"
+        "connection.sendall(b'stop')\n"
+        "try:\n"
+        "    connection.recv(1)\n"
+        "except OSError:\n"
+        "    pass\n"
+    )
+    try:
+        log = comfyui_log(tmp_path, b"shown by the last task\n", port=port)
+        with log.open("ab") as f:
+            f.write(b"after the last task\n")
+        result = run_exit(
+            tmp_path,
+            1,
+            port=port,
+            stop_output=f"Failed to stop pid 4242 on port {port}.",
+            stop_command=f"python -c {shlex.quote(stop_server)} {port}",
+        )
+        server.join(10)
+    finally:
+        comfyui.close()
+    assert not server.is_alive()
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert result.stdout.splitlines() == [
+        "comfyui: after the last task",
+        f"comfy: Failed to stop pid 4242 on port {port}.",
+    ]
+    assert log.exists()
