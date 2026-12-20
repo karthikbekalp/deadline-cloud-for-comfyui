@@ -123,6 +123,34 @@ unchanged models.
 `comfy run` also waits up to **Workflow Timeout** for ComfyUI to report progress, since loading a
 large model can take minutes without any. Raise it for long video workflows.
 
+A task that fails with the Workflow Timeout was still running the workflow, or one of its nodes
+had hung. Its `comfy:` lines show which: the workflow's progress, node by node, either goes on
+until the timeout, or stops. A longer timeout helps only a workflow that's slow. See
+[Task failures](troubleshooting.md#task-failures).
+
+ComfyUI runs workflows in one thread, its prompt worker. When a node ends that thread with an
+error that ComfyUI doesn't catch, such as `SystemExit`, ComfyUI still answers, but runs nothing
+more, and the task would wait out the Workflow Timeout. So the job adds a custom node that stops
+ComfyUI when that happens: `deadline_prompt_worker_watch.py`, in the `custom_nodes` folder of
+ComfyUI's base directory in the session. The task then fails within seconds, with "Lost
+connection to ComfyUI server", and its `comfyui:` lines show `[Deadline Cloud] ComfyUI's prompt
+worker stopped, so ComfyUI stops too:` and the traceback. The session's end then says "ComfyUI had
+already stopped." With `--disable-all-custom-nodes` in **Extra ComfyUI Arguments**, the job names
+the custom node in `--whitelist-custom-nodes`, with the custom nodes that you list there, so none
+of the names you list can start with `-`.
+
+The custom node doesn't stop ComfyUI, and the task waits for the Workflow Timeout as before:
+
+- in a job from a [custom job template](configuration.md#custom-job-templates) whose server
+  environment doesn't pass it to its Enter script, such as one made from an older version of the
+  extension's template;
+- on a ComfyUI build with a custom node policy in allowlist mode (`app/governance.py`), which
+  refuses it unless the policy lists its digest, and logs "Custom node pack
+  'deadline_prompt_worker_watch.py' is not permitted by your organization's policy." Its digest
+  changes whenever the custom node does, with a new version of the extension;
+- on a ComfyUI whose `main.py` has no `prompt_worker` function. The session's start then shows
+  `[Deadline Cloud] ComfyUI's main module has no prompt_worker function, …`.
+
 ## The task's log
 
 The session's log in Deadline Cloud monitor shows each task's log as the task runs:

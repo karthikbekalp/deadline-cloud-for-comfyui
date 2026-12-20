@@ -119,7 +119,9 @@ parameterDefinitions:
     address, port and input, output and base directories take precedence. Options
     that enable CORS or TLS, serve or download another front end, move the user or
     temp directory or the database, add an extra model paths file, or enable
-    ComfyUI-Manager are refused. Use Extra Model Paths Config for a model paths file.
+    ComfyUI-Manager are refused, and so is a custom node name in
+    --whitelist-custom-nodes that starts with "-". Use Extra Model Paths Config for a
+    model paths file.
 - name: ServerStartTimeout
   type: INT
   userInterface:
@@ -181,7 +183,7 @@ jobEnvironments:
     actions:
       onEnter:
         command: bash
-        args: ['{{Env.File.Enter}}', '{{Env.File.CheckRequirements}}', '{{Env.File.ServerLog}}']
+        args: ['{{Env.File.Enter}}', '{{Env.File.CheckRequirements}}', '{{Env.File.ServerLog}}', '{{Env.File.PromptWorkerWatch}}']
         timeout: 7200
       onExit:
         command: bash
@@ -299,6 +301,15 @@ jobEnvironments:
         fi
         mkdir -p -- "$BASE_DIR/custom_nodes" "$COMFYUI_OUTPUT_DIR" "$SESSION_INPUT_DIR" \
             2>&1 | diagnostics
+        # $3 is a custom node that stops ComfyUI when its prompt worker, which runs workflows, stops,
+        # so a task fails at once rather than wait for the Workflow Timeout. ComfyUI loads the base
+        # directory's custom_nodes before the packs' folders. A custom template whose onEnter
+        # doesn't pass it runs without it.
+        WATCH=""
+        if [ -n "${3:-}" ]; then
+            WATCH="deadline_prompt_worker_watch.py"
+            cp -- "$3" "$BASE_DIR/custom_nodes/$WATCH"
+        fi
         COMFYUI_SESSION_INPUT_DIR="$SESSION_INPUT_DIR" python - <<'PY' 2>&1 | diagnostics
         import json
         import os
@@ -446,7 +457,9 @@ jobEnvironments:
         # returns once ComfyUI is ready, or has stopped: then the launcher exits with 3.
         LAUNCHED=0
         COMFYUI_PORT="$PORT" COMFYUI_BASE_DIR="$BASE_DIR" COMFYUI_INPUT_DIR="$INPUT_DIR" \
+            COMFYUI_PROMPT_WORKER_WATCH="$WATCH" \
             python - ${MODEL_PATH_ARGS[@]+"${MODEL_PATH_ARGS[@]}"} <<'PY' || LAUNCHED=$?
+        import argparse
         import os
         import shlex
         import subprocess
@@ -480,13 +493,45 @@ jobEnvironments:
         except ValueError as e:
             print(f"openjd_fail: Invalid Extra ComfyUI Arguments: {e}", flush=True)
             sys.exit(1)
+        # With --disable-all-custom-nodes, ComfyUI loads only the custom nodes that
+        # --whitelist-custom-nodes names, and only its last ones, so the prompt worker watch is named
+        # with those the extra arguments name. These are parsed as ComfyUI's parser defines them.
+        watch = os.environ.get("COMFYUI_PROMPT_WORKER_WATCH", "")
+        watch_args = []
+        if watch:
+            class CustomNodeArgs(argparse.ArgumentParser):
+                def error(self, message):
+                    # Not exit, as argparse does: in older Pythons, exit_on_error=False doesn't
+                    # cover every error, such as an ambiguous option.
+                    raise ValueError(message)
+            nodes = CustomNodeArgs(add_help=False)
+            nodes.add_argument("--disable-all-custom-nodes", action="store_true")
+            nodes.add_argument("--whitelist-custom-nodes", nargs="+", default=[])
+            try:
+                known = nodes.parse_known_args(extra_args)[0]
+            except ValueError:
+                # ComfyUI refuses the extra arguments too, as it starts, and logs why.
+                known = None
+            # The names are passed on again, each as an argument of its own, so a name that
+            # starts with "-", which only "=" can give, would reach ComfyUI as an option, such as
+            # --whitelist-custom-nodes=--listen.
+            if known is not None and any(
+                name.startswith("-") for name in known.whitelist_custom_nodes
+            ):
+                print("openjd_fail: Invalid Extra ComfyUI Arguments: a custom node that "
+                      "--whitelist-custom-nodes names can't start with '-'", flush=True)
+                sys.exit(1)
+            if known is not None and known.disable_all_custom_nodes:
+                watch_args = ["--whitelist-custom-nodes", watch, *known.whitelist_custom_nodes]
         # ComfyUI's argparse parser uses the last value of repeated options, including
-        # abbreviations. Put the template's required values after the extra arguments.
+        # abbreviations. Put the template's required values after the extra arguments, and after
+        # the watch's --whitelist-custom-nodes, which passes on the names that the extra
+        # arguments give.
         process = subprocess.Popen(
             [
                 "comfy", "--skip-prompt", "--workspace", os.environ["COMFYUI_LOCATION"],
                 "launch", "--background", "--",
-                *extra_args, *sys.argv[1:],
+                *extra_args, *sys.argv[1:], *watch_args,
                 "--listen", "127.0.0.1", "--port", os.environ["COMFYUI_PORT"],
                 "--base-directory", os.environ["COMFYUI_BASE_DIR"],
                 "--input-directory", os.environ["COMFYUI_INPUT_DIR"],
@@ -1118,6 +1163,135 @@ jobEnvironments:
 
         if __name__ == "__main__":
             sys.exit(main(sys.argv))
+    - name: PromptWorkerWatch
+      filename: deadline_prompt_worker_watch.py
+      type: TEXT
+      data: |
+        """
+        Stops ComfyUI when its prompt worker stops, so that a task fails at once, with the reason in its
+        log, rather than hold the worker until the Workflow Timeout with nothing to show.
+
+        ComfyUI runs workflows in a thread of its own, the prompt worker, and catches only an Exception
+        from a node. Any other exception that a node raises ends the thread: rembg, for one, calls
+        sys.exit(1) when it can't import onnxruntime. Python's threading.excepthook ignores a SystemExit
+        without a word, and ComfyUI's server goes on answering, but runs nothing: the prompt stays
+        running, and comfy run waits for it until its timeout.
+
+        The server environment's Enter script copies this file into the custom_nodes folder of ComfyUI's
+        base directory, in the session. ComfyUI loads that folder before the custom node packs' folders,
+        and loads them all before it starts the prompt worker, with
+        threading.Thread(target=prompt_worker, ...) in main.py, which comfy launch runs as __main__. This
+        puts a function in its place that runs ComfyUI's prompt_worker, and when that ends with an
+        exception, prints why, with the traceback, and ends ComfyUI with exit code 1. comfy run then loses
+        its connection to ComfyUI, and fails.
+
+        It also sets threading.excepthook to a hook that does the same for the prompt worker, in case the
+        thread runs ComfyUI's function itself. Every other thread, such as one that a pack starts, goes to
+        the hook that was set before. A pack that sets a hook of its own doesn't stop the function above.
+        """
+
+        import functools
+        import os
+        import sys
+        import threading
+        import traceback
+
+        # ComfyUI reports a module without node mappings as a custom node that failed to import. This
+        # one adds no nodes.
+        NODE_CLASS_MAPPINGS = {}
+
+        # The most of the exception's message on the line that says the prompt worker stopped. The
+        # traceback after it has all of it.
+        SUMMARY_LENGTH = 1000
+
+        main = sys.modules.get("__main__")
+        prompt_worker = getattr(main, "prompt_worker", None)
+        # The code that each of the prompt worker's frames runs, in a traceback.
+        prompt_worker_code = getattr(prompt_worker, "__code__", None)
+        previous_hook = threading.excepthook
+
+
+        def is_prompt_worker(trace):
+            """
+            Whether a thread's exception came out of ComfyUI's prompt worker. Thread.run drops its target
+            before the hook runs, but the exception's traceback has a frame for each function that the
+            exception came out of: the thread's run, then prompt_worker, then each one inward to the node
+            that raised it. A pack's function of the same name runs other code.
+            """
+            while prompt_worker_code is not None and trace is not None:
+                if trace.tb_frame.f_code is prompt_worker_code:
+                    return True
+                trace = trace.tb_next
+            return False
+
+
+        def summary(exc_type, exc_value):
+            """The exception's type, and the first line of its message, such as "SystemExit: 1"."""
+            name = getattr(exc_type, "__qualname__", None) or str(exc_type)
+            try:
+                lines = str(exc_value).strip().splitlines() if exc_value is not None else []
+            except Exception:
+                lines = ["(its message can't be shown)"]
+            if not lines:
+                return name
+            message = lines[0][:SUMMARY_LENGTH]
+            if len(lines) > 1 or len(lines[0]) > SUMMARY_LENGTH:
+                message += " ..."
+            return f"{name}: {message}"
+
+
+        def flush():
+            # ComfyUI holds what's printed until it's flushed, and os._exit doesn't flush.
+            for stream in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+                try:
+                    stream.flush()
+                except Exception:
+                    pass
+
+
+        def stop(exc_type, exc_value, exc_traceback):
+            """Says why the prompt worker stopped, and ends ComfyUI."""
+            try:
+                # On stdout, after what the node printed there before it stopped. The traceback has no
+                # values of variables, such as a prompt's API key.
+                flush()
+                text = (
+                    "[Deadline Cloud] ComfyUI's prompt worker stopped, so ComfyUI stops too: "
+                    + summary(exc_type, exc_value)
+                    + "\n"
+                )
+                if exc_value is not None:
+                    text += "".join(traceback.format_exception(exc_type, exc_value, exc_traceback))
+                sys.stdout.write(text)
+                flush()
+            finally:
+                # The server runs in ComfyUI's main thread, which this can't stop otherwise.
+                os._exit(1)
+
+
+        def excepthook(args):
+            if not is_prompt_worker(args.exc_traceback):
+                return previous_hook(args)
+            stop(args.exc_type, args.exc_value, args.exc_traceback)
+
+
+        if prompt_worker_code is None:
+            print(
+                "[Deadline Cloud] ComfyUI's main module has no prompt_worker function, so a task whose "
+                "workflow stops ComfyUI's prompt worker waits until the Workflow Timeout.",
+                flush=True,
+            )
+        else:
+
+            @functools.wraps(prompt_worker)
+            def watched_prompt_worker(*args, **kwargs):
+                try:
+                    return prompt_worker(*args, **kwargs)
+                except BaseException as e:
+                    stop(type(e), e, e.__traceback__)
+
+            main.prompt_worker = watched_prompt_worker
+            threading.excepthook = excepthook
     - name: Exit
       filename: exit-comfyui-server.sh
       type: TEXT
@@ -1140,8 +1314,26 @@ jobEnvironments:
         if [ -f "$SERVER_LOG" ]; then
             python -I "$SERVER_LOG" rest
         fi
-        comfy --skip-prompt stop --port "$COMFYUI_PORT" 2>&1 | diagnostics
-        STOPPED=$?
+        # ComfyUI has already stopped, such as after its prompt worker stopped, when its port
+        # refuses a connection, rather than taking it, or not answering. comfy stop finds ComfyUI
+        # by what listens on the port, so it would find nothing to stop, and fail. Otherwise a
+        # comfy stop that fails fails Exit, even once the port is closed, since ComfyUI's processes
+        # can outlive it.
+        if python -I -c '
+        import socket, sys
+        try:
+            socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10).close()
+        except ConnectionRefusedError:
+            sys.exit(0)
+        except (OSError, ValueError):
+            pass
+        sys.exit(1)' "$COMFYUI_PORT"; then
+            echo "ComfyUI had already stopped."
+            STOPPED=0
+        else
+            comfy --skip-prompt stop --port "$COMFYUI_PORT" 2>&1 | diagnostics
+            STOPPED=$?
+        fi
         # Once ComfyUI is stopped, what it logged as it stopped, then the log itself, so the logs of
         # the worker's sessions don't pile up in its ComfyUI folder. It's kept when ComfyUI might
         # still be running.
