@@ -1674,3 +1674,446 @@ def test_a_save_node_no_list_reaches_doesnt_stop_the_split():
     assert prefixes(named, "9") == ["Varied_seed-1", "Varied_seed-2", "Varied_seed-3"]
     # Saved once, locally as on the farm, with its own name.
     assert named["10"]["inputs"]["filename_prefix"] == "Still"
+
+
+# ---------------------------------------------------------------------------------------------
+# Outputs that save nothing into ComfyUI's output folder, where the job looks for each task's files
+
+
+def titled(node: dict, title: str) -> dict:
+    """node with the title ComfyUI's API workflow gives it in _meta."""
+    return {**node, "_meta": {"title": title}}
+
+
+def preview(images: list) -> dict:
+    return titled({"class_type": "PreviewImage", "inputs": {"images": images}}, "Preview Image")
+
+
+def video_combine(images: list, save_output: Any) -> dict:
+    """VideoHelperSuite's Video Combine, which saves into the temp folder with save_output off."""
+    inputs = {"images": images, "filename_prefix": "AnimateDiff", "save_output": save_output}
+    return titled({"class_type": "VHS_VideoCombine", "inputs": inputs}, "Video Combine")
+
+
+def easy_sampler(image_output: str) -> dict:
+    """Easy-Use's sampler, which previews or saves what it renders as image_output says."""
+    inputs = {"pipe": ["2", 0], "image_output": image_output, "save_prefix": "ComfyUI"}
+    return titled({"class_type": "easy kSampler", "inputs": inputs}, "EasyKSampler")
+
+
+SAVE_IMAGE = titled(save(["3", 0]), "Save Image")
+# The output node types, as their OUTPUT_NODE says. MyImageSaver is a custom node the submitter
+# knows nothing else about.
+OUTPUT_TYPES = {
+    "SaveImage",
+    "PreviewImage",
+    "Preview3D",
+    "VHS_VideoCombine",
+    "easy kSampler",
+    "easy imageRemBg",
+    "MyImageSaver",
+    "ShowText|pysssss",
+    "Show any [Crystools]",
+    "Load image with metadata [Crystools]",
+    "PreviewAnimation",
+}
+
+
+def _is_output_type(class_type: str) -> bool | None:
+    """Which node types are outputs. This ComfyUI doesn't have UnknownNode."""
+    return None if class_type == "UnknownNode" else class_type in OUTPUT_TYPES
+
+
+def unsaved_warning(prompt: dict, split: bool = True) -> str | None:
+    plan = tasks.plan_tasks(copy.deepcopy(prompt), split=split, is_output=_is_output_type)
+    return tasks.unsaved_outputs_warning(plan, _is_output_type)
+
+
+def nothing_saved(outputs: str, option: str = "") -> str:
+    """The warning, with outputs as in "only output is ..." or "outputs are ..."."""
+    return (
+        "None of this workflow's outputs save files to ComfyUI's output folder, so the job fails "
+        f"after it renders. Its {outputs}. Add a Save node, such as Save Image{option}."
+    )
+
+
+def turn_on(names: str) -> str:
+    return f", or turn on the save option of {names}"
+
+
+@pytest.mark.parametrize(
+    "nodes, warning",
+    [
+        ({"n9": preview(["3", 0])}, nothing_saved("only output is Preview Image #9")),
+        (
+            {"n9": video_combine(["3", 0], False)},
+            nothing_saved(
+                "only output is Video Combine #9 (save_output is off)", turn_on("Video Combine #9")
+            ),
+        ),
+        (
+            {"n9": easy_sampler("Preview")},
+            nothing_saved(
+                "only output is EasyKSampler #9 (image_output is Preview)",
+                turn_on("EasyKSampler #9"),
+            ),
+        ),
+        (
+            {"n9": easy_sampler("Hide")},
+            nothing_saved(
+                "only output is EasyKSampler #9 (image_output is Hide)", turn_on("EasyKSampler #9")
+            ),
+        ),
+        (
+            {"n9": easy_sampler("None")},
+            nothing_saved(
+                "only output is EasyKSampler #9 (image_output is None)", turn_on("EasyKSampler #9")
+            ),
+        ),
+        (
+            {"n9": preview(["3", 0]), "n10": video_combine(["3", 0], False)},
+            nothing_saved(
+                "outputs are Preview Image #9 and Video Combine #10 (save_output is off)",
+                turn_on("Video Combine #10"),
+            ),
+        ),
+        # Custom node packs' outputs that show what they get, and save nothing.
+        (
+            {"n9": {"class_type": "ShowText|pysssss", "inputs": {"text": ["3", 0]}}},
+            nothing_saved("only output is Show Text 🐍 #9"),
+        ),
+        (
+            {
+                "n1": titled(
+                    {
+                        "class_type": "Load image with metadata [Crystools]",
+                        "inputs": {"image": "fox.png"},
+                    },
+                    "🪛 Load image with metadata",
+                ),
+                "n6": titled(
+                    {"class_type": "Show any [Crystools]", "inputs": {"any_value": ["1", 2]}},
+                    "🪛 Show any value to console/display",
+                ),
+            },
+            nothing_saved(
+                "outputs are 🪛 Load image with metadata #1 and "
+                "🪛 Show any value to console/display #6"
+            ),
+        ),
+        # Each of these saves into the output folder, or might.
+        ({"n9": SAVE_IMAGE}, None),
+        ({"n9": SAVE_IMAGE, "n10": preview(["3", 0])}, None),
+        ({"n9": video_combine(["3", 0], True)}, None),
+        ({"n9": easy_sampler("Save")}, None),
+        # Easy-Use saves into the output folder for every image_output but Hide, Preview and None,
+        # even for Hide&Save, Hide/Save and Sender.
+        ({"n9": easy_sampler("Hide&Save")}, None),
+        (
+            {
+                "n9": {
+                    "class_type": "easy imageRemBg",
+                    "inputs": {"images": ["3", 0], "image_output": "Hide/Save", "save_prefix": "C"},
+                }
+            },
+            None,
+        ),
+        ({"n9": easy_sampler("Sender")}, None),
+        # Core Preview 3D saves the 3D model it gets into the output folder, though it's a preview.
+        ({"n9": {"class_type": "Preview3D", "inputs": {"model_file": ["3", 0]}}}, None),
+        # A save option wired from another node isn't known until the workflow runs.
+        (
+            {
+                "n20": {"class_type": "PrimitiveBoolean", "inputs": {"value": False}},
+                "n9": video_combine(["3", 0], ["20", 0]),
+            },
+            None,
+        ),
+        # A custom node pack's output node, whose files the submitter can't know.
+        (
+            {
+                "n9": titled(
+                    {"class_type": "MyImageSaver", "inputs": {"images": ["3", 0]}}, "Mine"
+                ),
+                "n10": preview(["3", 0]),
+            },
+            None,
+        ),
+        # A node type this ComfyUI doesn't have, which may be an output on the workers.
+        (
+            {
+                "n9": {"class_type": "UnknownNode", "inputs": {"images": ["3", 0]}},
+                "n10": preview(["3", 0]),
+            },
+            None,
+        ),
+        # A node that names the files it saves runs when an output node uses it, even when it isn't
+        # one itself, such as Easy-Use's SaveImageLazy, with a file name prefix or a save prefix.
+        (
+            {
+                "n8": {
+                    "class_type": "easy saveImageLazy",
+                    "inputs": {"images": ["3", 0], "filename_prefix": "ComfyUI"},
+                },
+                "n9": preview(["8", 0]),
+            },
+            None,
+        ),
+        (
+            {
+                "n8": {
+                    "class_type": "MyLazySaver",
+                    "inputs": {"images": ["3", 0], "image_output": "Save", "save_prefix": "C"},
+                },
+                "n9": preview(["8", 0]),
+            },
+            None,
+        ),
+        # Without output nodes ComfyUI doesn't run the workflow, and a local Run says so.
+        ({}, None),
+    ],
+    ids=[
+        "preview",
+        "video combine, save_output off",
+        "easy-use preview",
+        "easy-use hide",
+        "easy-use none",
+        "preview and video combine",
+        "show text",
+        "crystools load and show",
+        "save image",
+        "save image and preview",
+        "video combine",
+        "easy-use save",
+        "easy-use hide&save",
+        "easy-use hide/save",
+        "easy-use sender",
+        "preview 3d",
+        "wired save option",
+        "custom output node",
+        "unknown node",
+        "saver that isn't an output",
+        "save prefix on a node that isn't an output",
+        "no outputs",
+    ],
+)
+def test_outputs_that_save_nothing_into_the_output_folder_warn(nodes, warning):
+    """
+    The job template fails a task that saves no files into ComfyUI's output folder, after it has
+    rendered. A preview saves into the temp folder, which the job doesn't keep.
+    """
+    assert unsaved_warning(workflow(n3=sampler(), **nodes)) == warning
+
+
+@pytest.mark.parametrize(
+    "save_input",
+    [
+        {"filename_prefix": "Fox"},
+        {"save_prefix": "Fox"},
+        {"save_output": True},
+        {"image_output": "Save"},
+    ],
+    ids=["filename_prefix", "save_prefix", "save_output", "image_output"],
+)
+def test_a_node_of_a_type_that_saves_nothing_may_save_with_a_save_input(save_input):
+    """As a later version of the type might."""
+    inputs = {"images": ["3", 0], "fps": 8.0, **save_input}
+    node = {"class_type": "PreviewAnimation", "inputs": inputs}
+    assert unsaved_warning(workflow(n3=sampler(), n9=node)) is None
+
+
+def test_the_warning_that_nothing_saves_says_what_to_do():
+    """It says to turn on a save option only for the outputs that have one."""
+    assert unsaved_warning(workflow(n3=sampler(), n9=preview(["3", 0]))) == (
+        "None of this workflow's outputs save files to ComfyUI's output folder, so the job fails "
+        "after it renders. Its only output is Preview Image #9. Add a Save node, such as Save "
+        "Image."
+    )
+    outputs = {
+        "n9": preview(["3", 0]),
+        "n10": video_combine(["3", 0], False),
+        "n11": easy_sampler("Hide"),
+    }
+    assert unsaved_warning(workflow(n3=sampler(), **outputs)) == (
+        "None of this workflow's outputs save files to ComfyUI's output folder, so the job fails "
+        "after it renders. Its outputs are Preview Image #9, Video Combine #10 (save_output is "
+        "off), and EasyKSampler #11 (image_output is Hide). Add a Save node, such as Save Image, "
+        "or turn on the save option of Video Combine #10 and EasyKSampler #11."
+    )
+
+
+def load_base64(image_output: str, data: Any = "/9j/4AAQ") -> dict:
+    """Easy-Use's Load Image (Base64), which previews or saves the image it loads."""
+    inputs = {"base64_data": data, "image_output": image_output, "save_prefix": "ComfyUI"}
+    return titled({"class_type": "easy loadImageBase64", "inputs": inputs}, "Load Image (Base64)")
+
+
+@pytest.mark.parametrize(
+    "nodes, warning",
+    [
+        (
+            {"n4": load_base64("Hide")},
+            nothing_saved("only output is Load Image (Base64) #4 (image_output is Hide)"),
+        ),
+        (
+            {
+                "n20": {"class_type": "PrimitiveString", "inputs": {"value": "/9j/4AAQ"}},
+                "n4": load_base64("Hide", ["20", 0]),
+            },
+            nothing_saved(
+                "only output is Load Image (Base64) #4 (image_output is Hide)",
+                turn_on("Load Image (Base64) #4"),
+            ),
+        ),
+        (
+            {"n4": load_base64("Preview"), "n9": easy_sampler("Preview")},
+            nothing_saved(
+                "outputs are Load Image (Base64) #4 (image_output is Preview) and EasyKSampler #9 "
+                "(image_output is Preview)",
+                turn_on("EasyKSampler #9"),
+            ),
+        ),
+    ],
+    ids=["loader", "loader that another node feeds", "loader and sampler"],
+)
+def test_the_warning_suggests_only_save_options_of_nodes_that_another_node_feeds(nodes, warning):
+    """
+    A node whose inputs are all values, such as a loader, would save an input with its save
+    option on, not what the job renders. It's still named.
+    """
+    assert unsaved_warning(workflow(n3=sampler(), **nodes)) == warning
+
+
+@pytest.mark.parametrize(
+    "node, name",
+    [
+        (titled(preview(["3", 0]), "Enhanced"), "Enhanced #9 (Preview Image)"),
+        ({"class_type": "PreviewImage", "inputs": {"images": ["3", 0]}}, "Preview Image #9"),
+        (
+            titled(
+                {"class_type": "PreviewAnimation", "inputs": {"images": ["3", 0], "fps": 8.0}},
+                "Preview Animation 16x768x768",
+            ),
+            "Preview Animation 16x768x768 #9 (Preview Animation)",
+        ),
+        # A save option is the reason given for a renamed node.
+        (titled(video_combine(["3", 0], False), "Final"), "Final #9 (save_output is off)"),
+    ],
+    ids=["renamed preview", "untitled preview", "renamed custom preview", "renamed video combine"],
+)
+def test_the_warning_that_nothing_saves_gives_a_renamed_previews_type(node, name):
+    """So the warning says why it names a node the workflow renamed."""
+    warning = unsaved_warning(workflow(n3=sampler(), n9=node))
+    assert warning is not None
+    assert f" Its only output is {name}. " in warning
+
+
+def test_the_nodes_the_submitter_adds_save_nothing():
+    """
+    In a job of one task, a list is a core Create List, which a ComfyUI that doesn't have it may
+    otherwise count as an output that saves.
+    """
+    prompt = workflow(n5=int_list("1, 2"), n3=sampler(seed=["5", 0]), n9=preview(["3", 0]))
+
+    def without_create_list(class_type: str) -> bool | None:
+        return None if class_type == "CreateList" else _is_output_type(class_type)
+
+    plan = tasks.plan_tasks(copy.deepcopy(prompt), split=False, is_output=without_create_list)
+    assert "CreateList" in class_types(plan)
+    warning = nothing_saved("only output is Preview Image #9")
+    assert tasks.unsaved_outputs_warning(plan, without_create_list) == warning
+
+
+@pytest.mark.parametrize(
+    "count, rest",
+    [
+        (5, "and Preview Image #14"),
+        (6, "Preview Image #14, and 1 more"),
+        (7, "Preview Image #14, and 2 more"),
+    ],
+    ids=["5", "6", "7"],
+)
+def test_the_warning_that_nothing_saves_names_at_most_5_outputs(count, rest):
+    previews = {f"n{number}": preview(["3", 0]) for number in range(10, 10 + count)}
+    assert unsaved_warning(workflow(n3=sampler(), **previews)) == nothing_saved(
+        "outputs are Preview Image #10, Preview Image #11, Preview Image #12, Preview Image #13, "
+        + rest
+    )
+
+
+def test_the_warning_that_nothing_saves_names_outputs_on_one_line():
+    node = titled(preview(["3", 0]), "Faces\nbefore")
+    assert unsaved_warning(workflow(n3=sampler(), n9=node)) == nothing_saved(
+        "only output is Faces before #9 (Preview Image)"
+    )
+
+
+def test_tasks_whose_outputs_save_nothing_warn_as_one_task_does():
+    """
+    Each task runs the same outputs, so every task fails. The extension's value nodes aren't
+    outputs, even in a ComfyUI that couldn't load them.
+    """
+    prompt = workflow(
+        n5=int_list("1, 2"), n3=sampler(seed=["5", 0]), n9=video_combine(["3", 0], False)
+    )
+    plan = tasks.plan_tasks(copy.deepcopy(prompt), is_output=_is_output_type)
+    assert job_tasks(plan) == [{"seed": "1"}, {"seed": "2"}]
+    assert "DeadlineIntValues" in class_types(plan)
+
+    def without_the_value_nodes(class_type: str) -> bool | None:
+        return None if class_type in tasks.DEADLINE_NODES else _is_output_type(class_type)
+
+    warning = nothing_saved(
+        "only output is Video Combine #9 (save_output is off)", turn_on("Video Combine #9")
+    )
+    assert tasks.unsaved_outputs_warning(plan, _is_output_type) == warning
+    assert tasks.unsaved_outputs_warning(plan, without_the_value_nodes) == warning
+
+
+# A list into a Video Combine with save_output off, and a Save Image that no list reaches, which
+# saves once: only the job's first task saves it.
+SAVED_ONCE = workflow(
+    n5=int_list("1, 2"),
+    n3=sampler(seed=["5", 0]),
+    n9=video_combine(["3", 0], False),
+    n4=sampler(seed=7),
+    n10=titled(save(["4", 0], "Still"), "Save Image"),
+)
+
+
+@pytest.mark.parametrize(
+    "added",
+    [{}, {"n11": titled(video_combine(["4", 0], False), "Still video")}],
+    ids=["save image", "and a video combine that no list reaches"],
+)
+def test_tasks_that_save_only_in_the_first_task_warn(added):
+    """
+    The job's other tasks skip a Save node that no list reaches, and save nothing. They skip a
+    Video Combine that no list reaches too, so the warning doesn't name it.
+    """
+    prompt = {**SAVED_ONCE, **{key.lstrip("n"): node for key, node in added.items()}}
+    assert unsaved_warning(prompt) == (
+        "Only the job's first task saves files to ComfyUI's output folder, since no list reaches "
+        "Save Image #10. The other tasks fail after they render. Their only output is Video "
+        "Combine #9 (save_output is off). Connect a list to a Save node, or turn on the save "
+        "option of Video Combine #9."
+    )
+
+
+@pytest.mark.parametrize(
+    "changed, split",
+    [
+        ({}, False),
+        ({"n5": int_list("1")}, True),
+        ({"n9": video_combine(["3", 0], True)}, True),
+        ({"n9": titled(save(["3", 0], "Varied"), "Save Image"), "n11": preview(["3", 0])}, True),
+    ],
+    ids=["one task", "one value", "video combine", "save image that a list reaches"],
+)
+def test_tasks_that_all_save_dont_warn(changed, split):
+    """
+    A job of one task runs the Save node that no list reaches, and so does the first task of a
+    list of one value. Every task runs a Save node that a list reaches, beside a preview.
+    """
+    prompt = {**SAVED_ONCE, **{key.lstrip("n"): node for key, node in changed.items()}}
+    assert unsaved_warning(prompt, split=split) is None

@@ -131,6 +131,52 @@ PAIRING_WARNING = (
     "Your lists are matched one to one (first with first, second with second), not in every "
     "combination. To run every combination, connect them through a Combine Values custom node."
 )
+# The job template fails a task that saves no files into ComfyUI's output folder, after it has
+# rendered. The panel warns when every output the job runs is known not to save there, such as a
+# Preview Image, or only the job's first task saves there. The submitter fills in the outputs, as
+# "only output is Preview Image #9" or "outputs are Preview Image #9 and Video Combine #3
+# (save_output is off)", and for outputs with a save option that another node feeds, ", or turn on
+# the save option of Video Combine #3".
+NOTHING_SAVED = (
+    "None of this workflow's outputs save files to ComfyUI's output folder, so the job fails after "
+    "it renders. Its {outputs}. Add a Save node, such as Save Image{option}."
+)
+FIRST_TASK_SAVES = (
+    "Only the job's first task saves files to ComfyUI's output folder, since no list reaches "
+    "{once}. The other tasks fail after they render. Their {outputs}. Connect a list to a Save "
+    "node{option}."
+)
+# The image_output values with which Easy-Use's nodes save no files into the output folder: Preview
+# saves into the temp folder, and Hide and None save nothing.
+_UNSAVED_IMAGE_OUTPUTS = ("Hide", "Preview", "None")
+# The output node types that save no files into the output folder, each with its display name: they
+# show what they get in ComfyUI, from the temp folder or as text, or only read a file. Each is
+# checked in its source. Any other type may save, even one named like a preview: core Preview 3D
+# saves into the output folder.
+_SAVES_NOTHING = {
+    # Core ComfyUI's
+    "PreviewImage": "Preview Image",
+    "PreviewAny": "Preview as Text",
+    "PreviewAudio": "Preview Audio",
+    "MaskPreview": "Preview Mask",
+    "ImageCompare": "Compare Images",
+    "Preview3DAdvanced": "Preview 3D (Advanced)",
+    "PreviewGaussianSplat": "Preview Splat",
+    "PreviewPointCloud": "Preview Point Cloud",
+    # Custom node packs'
+    "ShowText|pysssss": "Show Text 🐍",
+    "Show any [Crystools]": "🪛 Show any value to console/display",
+    "Preview from image [Crystools]": "🪛 Preview from image",
+    "Load image with metadata [Crystools]": "🪛 Load image with metadata",
+    "PreviewAnimation": "Preview Animation",
+    "ImageAndMaskPreview": "ImageAndMaskPreview",
+    "SEGSPreview": "SEGSPreview",
+    "MaskPreview+": "🔧 Mask Preview",
+    "Image Comparer (rgthree)": "Image Comparer (rgthree)",
+}
+# The inputs with which a node may save files, whatever its type, as a later version of one of
+# those types might.
+_SAVE_INPUTS = ("filename_prefix", "save_prefix", "save_output", "image_output")
 
 
 def unattached_warning(folder: str, images: Sequence[str]) -> str:
@@ -1059,6 +1105,107 @@ def _unnamed_saver(
             return current
         waiting.extend(after.get(current, []))
     return None
+
+
+def _unsaved(node_id: str, node: Mapping[str, Any]) -> tuple[str, str | None] | None:
+    """
+    For a node that's known to save no files into the output folder, the name the warning gives it
+    and, when turning on a save option of its own would save what the job renders, its name for
+    that; None when it may save some. Such a node has a save option that's off, as
+    VideoHelperSuite's Video Combine with save_output off, or is of a type in _SAVES_NOTHING
+    without a save input. An option wired from another node isn't known.
+    """
+    inputs = node.get("inputs") or {}
+    name = _one_line(f"{_title(node)} #{node_id}")
+    # A node that no other node feeds, such as Easy-Use's Load Image (Base64), only loads: turning
+    # its save option on would save an input, not what the job renders.
+    renders = name if any(_is_link(value) for value in inputs.values()) else None
+    # These options count for every node type that has them, since their values say the node
+    # saves nothing: Video Combine with save_output off saves into the temp folder, as Easy-Use's
+    # nodes do with image_output Preview.
+    if inputs.get("save_output") is False:
+        return f"{name} (save_output is off)", renders
+    image_output = inputs.get("image_output")
+    if isinstance(image_output, str) and image_output in _UNSAVED_IMAGE_OUTPUTS:
+        return f"{name} (image_output is {image_output})", renders
+    display = _SAVES_NOTHING.get(str(node.get("class_type")))
+    if display is None or any(key in inputs for key in _SAVE_INPUTS):
+        return None
+    meta = node.get("_meta")
+    title = meta.get("title") if isinstance(meta, dict) else None
+    if not title or _one_line(str(title)) == display:
+        return _one_line(f"{display} #{node_id}"), None
+    # A renamed node's type says why the warning names it.
+    return f"{name} ({display})", None
+
+
+def _listed(names: Sequence[str]) -> str:
+    """The names, as in "A", "A and B", "A, B, and C", or "A, B, C, D, E, and 2 more"."""
+    if len(names) > 5:
+        return ", ".join(names[:5]) + f", and {len(names) - 5} more"
+    if len(names) < 3:
+        return " and ".join(names)
+    return ", ".join(names[:-1]) + f", and {names[-1]}"
+
+
+def _outputs(unsaved: Sequence[tuple[str, str | None]]) -> dict[str, str]:
+    """NOTHING_SAVED's and FIRST_TASK_SAVES's outputs and option, for _unsaved's nodes."""
+    names = [name for name, _ in unsaved]
+    switches = [switch for _, switch in unsaved if switch is not None]
+    return {
+        "outputs": (
+            f"only output is {names[0]}" if len(names) == 1 else f"outputs are {_listed(names)}"
+        ),
+        "option": f", or turn on the save option of {_listed(switches)}" if switches else "",
+    }
+
+
+def unsaved_outputs_warning(plan: TaskPlan, is_output: IsOutput) -> str | None:
+    """
+    NOTHING_SAVED when none of the planned workflow's outputs save files into ComfyUI's output
+    folder, or, in a job of more than one task, FIRST_TASK_SAVES when only Save nodes that no list
+    reaches do, which the other tasks skip. Otherwise None, also for a workflow without outputs,
+    which ComfyUI doesn't run. An output node, as is_output says, a node type it doesn't know, and
+    any node with a file name prefix may save, unless _unsaved knows it doesn't, so a custom node
+    pack's preview that _SAVES_NOTHING doesn't list gets no warning.
+    """
+    # The outputs that may save, by name, and those that don't, as _unsaved names them, each with
+    # whether only the job's first task runs it.
+    savers: list[tuple[str, bool]] = []
+    unsaved: list[tuple[tuple[str, str | None], bool]] = []
+    for node_id, node in plan.workflow.items():
+        if not isinstance(node, dict):
+            continue
+        class_type = str(node.get("class_type"))
+        meta = node.get("_meta") or {}
+        # The submitter's own nodes save nothing.
+        if class_type in DEADLINE_NODES or meta.get(LOCAL_META) is True:
+            continue
+        inputs = node.get("inputs") or {}
+        prefixed = "filename_prefix" in inputs or "save_prefix" in inputs
+        if is_output(class_type) is False and not prefixed:
+            continue
+        found = _unsaved(node_id, node)
+        once = meta.get(ONCE_META) is True
+        if found is None:
+            savers.append((_one_line(f"{_title(node)} #{node_id}"), once))
+        else:
+            unsaved.append((found, once))
+    if not savers and not unsaved:
+        return None
+    if not savers:
+        return NOTHING_SAVED.format(**_outputs([found for found, _ in unsaved]))
+    # The job's other tasks skip the Save nodes that no list reaches.
+    several = any(
+        isinstance(parameter.range, str) or len(parameter.range) > 1
+        for parameter in plan.parameters
+    )
+    every_task = [found for found, once in unsaved if not once]
+    if not several or not every_task or not all(once for _, once in savers):
+        return None
+    return FIRST_TASK_SAVES.format(
+        once=_listed([name for name, _ in savers]), **_outputs(every_task)
+    )
 
 
 def _replace_value_nodes(

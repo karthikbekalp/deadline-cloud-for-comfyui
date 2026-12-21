@@ -443,7 +443,9 @@ A Text Values line, however long, adds only its number.
 
 A Save node that none of the lists reach, such as a Save Image for an image that every value
 shares, saves once, as it does in a local **Run**. The job's first task saves it, with ComfyUI's
-own name, such as `ComfyUI_00001_.png`, and the other tasks skip it.
+own name, such as `ComfyUI_00001_.png`, and the other tasks skip it. When nothing else saves files
+into the output folder, such as when the lists reach only a Video Combine with **save_output** off,
+the other tasks save nothing and fail after they render, and the panel warns about it.
 
 ## Submit and follow the tasks
 
@@ -644,6 +646,7 @@ When you submit:
 | `Your lists are matched one to one (first with first, second with second), not in every combination. …` | A warning: two or more lists meet without Combine Values. To render every combination, connect them through [Combine Values](#combine-values). If you meant to match them one to one, submit as it is. See [How lists combine](#how-lists-combine). |
 | `This job runs as one task, because its lists can't be split into tasks that match a local Run. …` | A warning: see [When the job runs as one task](#when-the-job-runs-as-one-task) for the causes. Connect the lists so they meet at one node, or through Combine Values. |
 | `This job template can't split lists into tasks, so the job runs as one task. …` | A warning: the [custom job template](configuration.md#custom-job-templates) can't split lists. Base it on the extension's `comfy_cli_job_template.yaml`, or submit with the extension's template. |
+| `Only the job's first task saves files to ComfyUI's output folder, since no list reaches Save Image #10. …` | A warning: no list reaches the Save nodes it names first, so only the first task runs them. The other tasks run only the outputs it names next, which save no files into the output folder, so those tasks fail after they render. Connect a list to a Save node, or turn on the save option it names, such as Video Combine's **save_output**. See [Output file names](#output-file-names) and [A warning that nothing saves files](troubleshooting.md#a-warning-that-nothing-saves-files). |
 | `This job is over Deadline Cloud's limits: at most 10,000 tasks and 16 lists, and 1,024 values in a list. …` | **Submit** stays off. The job has more than 10,000 tasks or 16 lists, a Float Values or Int Values list has more than 1,024 values that aren't an even range, or lists matched one to one make more than 1,024 tasks. See [Limits](#limits). |
 | `Deadline Cloud can't split this workflow's lists into tasks. …` | **Submit** stays off. A Combine Values that a Save node uses is in a workflow whose lists can't be split into tasks, such as lists in branches that never meet, or a list that reaches a node both directly and through Combine Values. Core nodes can't make its combinations in one task. See [When the job runs as one task](#when-the-job-runs-as-one-task). |
 | `This job template can't split lists into tasks. Use the extension's job template to get a task for each value.` | **Submit** stays off. The [custom job template](configuration.md#custom-job-templates) can't split lists, and a Combine Values that a Save node uses needs one that can. Submit with the extension's template, or base yours on its `comfy_cli_job_template.yaml`. |

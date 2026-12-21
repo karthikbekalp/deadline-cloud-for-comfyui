@@ -81,6 +81,7 @@ from .tasks import (
     name_local_outputs,
     plan_tasks,
     supports_tasks,
+    unsaved_outputs_warning,
 )
 
 logger = logging.getLogger(__name__)
@@ -646,6 +647,9 @@ def _prepare(
     )
     prepared = _Prepared(tasks=tasks, conda_channels=resolve_conda_channels(config))
     prepared.warnings.extend(tasks.warnings)
+    # The job fails a task that saves nothing into the output folder, but only after it renders.
+    if unsaved := unsaved_outputs_warning(tasks, _is_output_node):
+        prepared.warnings.append(unsaved)
     prepared.values["OutputDir"] = folder_paths.get_output_directory()
     prepared.values["InputDir"] = str(input_dir)
     # A comfy package no newer than this ComfyUI, which the panel shows and the artist can change,

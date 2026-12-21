@@ -3667,3 +3667,180 @@ def test_jobs_refuse_combinations_for_a_saver_without_a_file_name_prefix(comfy, 
         "Combine Values #7 makes combinations for My Image Saver #21, which saves files without a "
         "file name prefix."
     )
+
+
+def _output_nodes(monkeypatch) -> None:
+    """
+    ComfyUI's nodes module, with Save Image, Preview Image, VideoHelperSuite's Video Combine,
+    Easy-Use's Image Remove Bg, Custom-Scripts' Show Text and a custom node pack's saver as
+    outputs, as their OUTPUT_NODE says.
+    """
+    outputs = (
+        "SaveImage",
+        "PreviewImage",
+        "VHS_VideoCombine",
+        "easy imageRemBg",
+        "ShowText|pysssss",
+        "MyImageSaver",
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "nodes",
+        types.SimpleNamespace(
+            NODE_CLASS_MAPPINGS={
+                **{name: type("Output", (), {"OUTPUT_NODE": True}) for name in outputs},
+                "KSampler": type("Sampler", (), {}),
+                "CheckpointLoaderSimple": type("Loader", (), {}),
+            },
+            LOADED_MODULE_DIRS={},
+        ),
+    )
+
+
+NOTHING_SAVED = (
+    "None of this workflow's outputs save files to ComfyUI's output folder, so the job fails after "
+    "it renders. Its only output is {}. Add a Save node, such as Save Image{}."
+)
+_TURN_ON = ", or turn on the save option of {}"
+_PREVIEW = {
+    "class_type": "PreviewImage",
+    "inputs": {"images": ["3", 0]},
+    "_meta": {"title": "Preview Image"},
+}
+_SAVE = {
+    "class_type": "SaveImage",
+    "inputs": {"images": ["3", 0], "filename_prefix": "fox"},
+    "_meta": {"title": "Save Image"},
+}
+_CUSTOM_SAVER = {
+    "class_type": "MyImageSaver",
+    "inputs": {"images": ["3", 0], "path": "renders"},
+    "_meta": {"title": "My Image Saver"},
+}
+
+
+def _video_combine(save_output: bool) -> dict:
+    return {
+        "class_type": "VHS_VideoCombine",
+        "inputs": {
+            "images": ["3", 0],
+            "filename_prefix": "AnimateDiff",
+            "save_output": save_output,
+        },
+        "_meta": {"title": "Video Combine"},
+    }
+
+
+def _remove_background(image_output: str) -> dict:
+    return {
+        "class_type": "easy imageRemBg",
+        "inputs": {"images": ["3", 0], "image_output": image_output, "save_prefix": "ComfyUI"},
+        "_meta": {"title": "Image Remove Bg"},
+    }
+
+
+def _rendered(**outputs: dict) -> dict:
+    """WORKFLOW's checkpoint and sampler, with outputs by node ID, without the "n"."""
+    return {
+        "4": WORKFLOW["4"],
+        "3": WORKFLOW["3"],
+        **{key.lstrip("n"): node for key, node in outputs.items()},
+    }
+
+
+@pytest.mark.parametrize(
+    "outputs, warning",
+    [
+        ({"n9": _PREVIEW}, NOTHING_SAVED.format("Preview Image #9", "")),
+        (
+            {"n9": _video_combine(False)},
+            NOTHING_SAVED.format(
+                "Video Combine #9 (save_output is off)", _TURN_ON.format("Video Combine #9")
+            ),
+        ),
+        (
+            {"n9": _remove_background("Preview")},
+            NOTHING_SAVED.format(
+                "Image Remove Bg #9 (image_output is Preview)",
+                _TURN_ON.format("Image Remove Bg #9"),
+            ),
+        ),
+        (
+            {"n9": {"class_type": "ShowText|pysssss", "inputs": {"text": ["3", 0]}}},
+            NOTHING_SAVED.format("Show Text 🐍 #9", ""),
+        ),
+        ({"n9": _video_combine(True)}, None),
+        ({"n9": _remove_background("Save")}, None),
+        ({"n9": _SAVE}, None),
+        ({"n9": _SAVE, "n10": _PREVIEW}, None),
+        # A custom node pack's output node, whose files the submitter can't know.
+        ({"n9": _CUSTOM_SAVER, "n10": _PREVIEW}, None),
+    ],
+    ids=[
+        "preview",
+        "video combine, save_output off",
+        "easy-use preview",
+        "show text",
+        "video combine",
+        "easy-use save",
+        "save image",
+        "save image and preview",
+        "custom output node",
+    ],
+)
+def test_the_plan_warns_when_nothing_saves_into_the_output_folder(
+    comfy, monkeypatch, outputs, warning
+):
+    """
+    The job template fails a task that saves no files into ComfyUI's output folder, after it has
+    rendered. A preview, or Video Combine with save_output off, saves into the temp folder.
+    """
+    _output_nodes(monkeypatch)
+    status, plan = run(
+        call(comfy, "/deadline/plan", {"workflow": _rendered(**outputs), "name": "fox"})
+    )
+    assert status == 200, plan
+    # The only other warning is the missing checkpoint's.
+    others = [w for w in plan["warnings"] if "m.safetensors" not in w]
+    assert others == ([] if warning is None else [warning])
+
+
+def test_the_plan_warns_when_the_only_save_node_is_bypassed(comfy, monkeypatch):
+    """
+    ComfyUI leaves a bypassed or muted node out of the API workflow, as it doesn't run, so the
+    plan reads the API workflow, not the UI one.
+    """
+    _output_nodes(monkeypatch)
+    ui_workflow = {
+        "nodes": [
+            {"id": 9, "type": "PreviewImage", "mode": 0, "widgets_values": []},
+            {"id": 10, "type": "SaveImage", "mode": 4, "widgets_values": ["fox"]},
+        ],
+        "links": [],
+    }
+    body = {"workflow": _rendered(n9=_PREVIEW), "ui_workflow": ui_workflow, "name": "fox"}
+    status, plan = run(call(comfy, "/deadline/plan", body))
+    assert status == 200, plan
+    others = [w for w in plan["warnings"] if "m.safetensors" not in w]
+    assert others == [NOTHING_SAVED.format("Preview Image #9", "")]
+
+
+@pytest.mark.parametrize("path, status", [("/deadline/bundle", 200), ("/deadline/jobs", 202)])
+def test_submissions_warn_when_nothing_saves_into_the_output_folder(
+    comfy, monkeypatch, path, status
+):
+    """
+    Writing a bundle and submitting, as the panel does through /deadline/jobs, return the warning
+    too, once, and still go ahead.
+    """
+    _output_nodes(monkeypatch)
+    fake_tools(monkeypatch, comfy.tmp_path)
+    body = {**JOB, "workflow": _rendered(n9=_video_combine(False))}
+    returned, response = run(call(comfy, path, body))
+    assert returned == status, response
+    others = [w for w in response["warnings"] if "m.safetensors" not in w]
+    assert others == [
+        NOTHING_SAVED.format(
+            "Video Combine #9 (save_output is off)", _TURN_ON.format("Video Combine #9")
+        )
+    ]
